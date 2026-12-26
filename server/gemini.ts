@@ -1,0 +1,238 @@
+import { GoogleGenAI } from '@google/genai';
+import { TALUKAS } from '../src/core/csvSeed';
+import type {
+  DraftComplaint,
+  GrievanceCategory,
+  RagEvidence,
+  SentimentLabel,
+  SupportedLanguage,
+  UrgencyLevel,
+} from '../src/core/types';
+
+export function isGeminiConfigured(): boolean {
+  const key = process.env.GEMINI_API_KEY;
+  return Boolean(key && key.trim().length > 10 && key !== 'MY_GEMINI_API_KEY');
+}
+
+function getClient(): GoogleGenAI {
+  const key = process.env.GEMINI_API_KEY;
+  if (!key || !key.trim() || key === 'MY_GEMINI_API_KEY') {
+    throw new Error('GEMINI_API_KEY is not configured in the server environment.');
+  }
+  return new GoogleGenAI({
+    apiKey: key,
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
+}
+
+function extractJsonObject<T>(rawText: string | undefined): T {
+  const trimmed = (rawText ?? '').trim();
+  if (!trimmed) {
+    throw new Error('Empty JSON output returned by Gemini.');
+  }
+  // Strip optional markdown fences if any slip through
+  const cleaned = trimmed
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  return JSON.parse(cleaned) as T;
+}
+
+export async function runIntakeAgent(params: {
+  text?: string;
+  audioBase64?: string;
+  audioMimeType?: string;
+  preferredLanguage?: SupportedLanguage;
+  categories: GrievanceCategory[];
+  citizenName?: string;
+  citizenContact?: string;
+}): Promise<{ draft: DraftComplaint; model: string; latencyMs: number }> {
+  const start = Date.now();
+  const ai = getClient();
+  const model = 'gemini-helium';
+
+  const categoryListText = params.categories
+    .map(
+      (c) =>
+        `${c.category_id}: ${c.category_name} / ${c.subcategory} (sensitive=${c.is_sensitive}, hide_id=${c.identity_hidden})`,
+    )
+    .join('\n');
+
+  const systemInstruction = `You are the Multilingual Citizen Grievance Intake Agent for JanSetu (HackFusion 4).
+Accept messy complaints in Marathi (मराठी), Hindi (हिन्दी), or English — either text or audio voice recording.
+Extract a structured grievance draft using ONLY the official category_id values and talukas provided below.
+If audio is supplied, transcribe it faithfully into "transcript" in the spoken language first, then extract the fields.
+Identify missing details (for example, exact ward/landmark or pole number) politely.
+Keep "follow_up_question" concise in the SAME language as the citizen's complaint (Marathi, Hindi, or English).
+Keep "ai_summary" crisp and factual in English for the officer dashboard.
+Official Talukas: ${TALUKAS.join(', ')}
+Official Categories:\n${categoryListText}`;
+
+  const schema = {
+    type: 'object',
+    properties: {
+      language: { type: 'string', enum: ['en', 'hi', 'mr'] },
+      transcript: { type: 'string' },
+      category_id: { type: 'string' },
+      description: { type: 'string' },
+      taluka: { type: 'string' },
+      locality: { type: 'string' },
+      urgency: { type: 'string', enum: ['low', 'medium', 'high', 'critical'] },
+      sentiment: { type: 'string', enum: ['calm', 'frustrated', 'urgent', 'distressed'] },
+      confidence: { type: 'number' },
+      missing_details: { type: 'array', items: { type: 'string' } },
+      follow_up_question: { type: 'string' },
+      ai_summary: { type: 'string' },
+    },
+    required: [
+      'language',
+      'category_id',
+      'description',
+      'taluka',
+      'locality',
+      'urgency',
+      'sentiment',
+      'confidence',
+      'missing_details',
+      'follow_up_question',
+      'ai_summary',
+    ],
+  };
+
+  const inputBlocks: Array<
+    | { type: 'text'; text: string }
+    | { type: 'audio'; mime_type: string; data: string }
+  > = [];
+
+  if (params.audioBase64 && params.audioMimeType) {
+    inputBlocks.push({
+      type: 'audio',
+      mime_type: params.audioMimeType,
+      data: params.audioBase64,
+    });
+  }
+
+  const textPrompt = params.text?.trim()
+    ? `Citizen complaint (${params.preferredLanguage ?? 'auto-detect'}): ${params.text.trim()}`
+    : `Please transcribe the citizen's voice complaint above and extract the structured draft.`;
+
+  inputBlocks.push({ type: 'text', text: textPrompt });
+
+  const interaction = await ai.interactions.create({
+    model,
+    input: inputBlocks,
+    system_instruction: systemInstruction,
+    generation_config: { thinking_level: 'low' },
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema,
+    },
+    store: false,
+  });
+
+  const parsed = extractJsonObject<{
+    language: SupportedLanguage;
+    transcript?: string;
+    category_id: string;
+    description: string;
+    taluka: string;
+    locality: string;
+    urgency: UrgencyLevel;
+    sentiment: SentimentLabel;
+    confidence: number;
+    missing_details: string[];
+    follow_up_question: string;
+    ai_summary: string;
+  }>(interaction.output_text);
+
+  const matchedCat =
+    params.categories.find((c) => c.category_id === parsed.category_id) ??
+    params.categories[0];
+
+  const validTaluka =
+    TALUKAS.find((t) => t.toLowerCase() === (parsed.taluka ?? '').toLowerCase()) ??
+    TALUKAS[0];
+
+  const draft: DraftComplaint = {
+    draft_id: `DRF-${Date.now().toString(36).toUpperCase()}`,
+    language: (['en', 'hi', 'mr'].includes(parsed.language)
+      ? parsed.language
+      : params.preferredLanguage ?? 'en') as SupportedLanguage,
+    raw_text: params.text?.trim() || parsed.transcript?.trim() || parsed.description,
+    transcript: parsed.transcript?.trim() || undefined,
+    input_mode: params.audioBase64 ? 'voice' : 'text',
+    category_id: matchedCat.category_id,
+    category_name: matchedCat.category_name,
+    subcategory: matchedCat.subcategory,
+    description: parsed.description.trim(),
+    taluka: validTaluka,
+    locality: parsed.locality?.trim() || 'Unspecified landmark',
+    urgency: parsed.urgency,
+    sentiment: parsed.sentiment,
+    confidence: Math.min(0.99, Math.max(0.2, Number(parsed.confidence.toFixed(2)))),
+    missing_details: Array.isArray(parsed.missing_details) ? parsed.missing_details.slice(0, 4) : [],
+    follow_up_question: parsed.follow_up_question?.trim() || undefined,
+    ai_summary: parsed.ai_summary?.trim() || parsed.description.slice(0, 140),
+    citizen_name: params.citizenName?.trim() || undefined,
+    citizen_contact: params.citizenContact?.trim() || undefined,
+  };
+
+  return { draft, model, latencyMs: Date.now() - start };
+}
+
+export async function generateEmbeddingVector(text: string): Promise<number[] | undefined> {
+  if (!isGeminiConfigured()) return undefined;
+  try {
+    const ai = getClient();
+    const res = await ai.models.embedContent({
+      model: 'gemini-embedding-2',
+      contents: [text.slice(0, 1000)],
+    });
+    const values = res.embeddings?.[0]?.values;
+    if (Array.isArray(values) && values.length > 0) {
+      return values;
+    }
+    return undefined;
+  } catch (err) {
+    // Log clearly on server; callers still retain deterministic lexical similarity without faking embeddings
+    console.warn('[gemini-embedding-2] Embedding request skipped:', err instanceof Error ? err.message : err);
+    return undefined;
+  }
+}
+
+export async function generateCitizenAckMessage(params: {
+  language: SupportedLanguage;
+  refNumber: string;
+  departmentName: string;
+  status: string;
+  slaDays: number;
+  isSensitive: boolean;
+  identityHidden: boolean;
+  ragEvidence: RagEvidence[];
+}): Promise<{ message: string; model: string }> {
+  const ai = getClient();
+  const model = 'gemini-3.5-flash-lite';
+  const langName =
+    params.language === 'mr' ? 'Marathi' : params.language === 'hi' ? 'Hindi' : 'English';
+
+  const interaction = await ai.interactions.create({
+    model,
+    input: `Write a reassuring, clear 2-sentence citizen SMS/WhatsApp update in ${langName} for grievance ${params.refNumber}.
+Department: ${params.departmentName}
+Status: ${params.status}
+SLA: ${params.slaDays} days
+Sensitive / Human Review Hold: ${params.isSensitive}
+Identity Hidden: ${params.identityHidden}
+Do NOT claim a sensitive case is resolved or closed. Mention the unique reference number ${params.refNumber}.`,
+    system_instruction: 'Output plain citizen-friendly text only, zero markdown, max 2 sentences.',
+    generation_config: { thinking_level: 'minimal' },
+    store: false,
+  });
+
+  const msg = interaction.output_text?.trim();
+  if (!msg) {
+    throw new Error('Empty acknowledgment text returned by Gemini.');
+  }
+  return { message: msg, model };
+}
