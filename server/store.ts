@@ -46,6 +46,7 @@ export class GrievanceStore {
   private db: DatabaseState;
   private pgDb: PostgresDatabase | null = null;
   private storageBackend: 'postgres' | 'json_file' = 'json_file';
+  private storageError: string | undefined;
   private saveChain: Promise<void> = Promise.resolve();
 
   constructor() {
@@ -70,25 +71,60 @@ export class GrievanceStore {
     return this.storageBackend;
   }
 
+  public getStorageError(): string | undefined {
+    return this.storageError;
+  }
+
+  private formatPostgresInitError(databaseUrl: string, err: unknown): string {
+    let host = '';
+    try {
+      host = new URL(databaseUrl).hostname;
+    } catch {
+      return 'DATABASE_URL is not a valid PostgreSQL connection string.';
+    }
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    if (/ENOTFOUND/i.test(rawMsg) && /^dpg-[a-z0-9-]+$/i.test(host)) {
+      return `Cannot resolve Render internal host "${host}" from this network. Use Render's External Database URL (ending in .render.com) outside Render, or remove DATABASE_URL here to use local storage.`;
+    }
+    if (/ENOTFOUND/i.test(rawMsg)) {
+      return `Could not resolve PostgreSQL host "${host}". Check DATABASE_URL.`;
+    }
+    if (/ECONNREFUSED|ETIMEDOUT|timeout/i.test(rawMsg)) {
+      return `Could not connect to PostgreSQL host "${host}". Verify the database is running and accessible from this network.`;
+    }
+    return `PostgreSQL connection failed at "${host}". Verify DATABASE_URL and SSL settings.`;
+  }
+
   public async init(): Promise<void> {
     const databaseUrl = (process.env.DATABASE_URL ?? '').trim();
     if (databaseUrl) {
-      this.pgDb = new PostgresDatabase(databaseUrl);
-      await this.pgDb.initSchema();
-      this.storageBackend = 'postgres';
-      const loaded = await this.pgDb.loadState();
-      if (loaded) {
-        const sanitized = this.sanitizeLoadedTraces(loaded);
-        this.db = loaded;
-        if (sanitized) {
-          await this.persist();
+      const candidate = new PostgresDatabase(databaseUrl);
+      try {
+        await candidate.initSchema();
+        this.pgDb = candidate;
+        this.storageBackend = 'postgres';
+        this.storageError = undefined;
+        const loaded = await candidate.loadState();
+        if (loaded) {
+          const sanitized = this.sanitizeLoadedTraces(loaded);
+          this.db = loaded;
+          if (sanitized) {
+            await this.persist();
+          }
+        } else {
+          this.seedDemoRecords();
+          await this.persist({ replaceAll: true });
         }
-      } else {
-        this.seedDemoRecords();
-        await this.persist({ replaceAll: true });
+        console.log('JanSetu storage ready: PostgreSQL');
+        return;
+      } catch (err) {
+        await candidate.close().catch(() => undefined);
+        this.pgDb = null;
+        this.storageError = this.formatPostgresInitError(databaseUrl, err);
+        console.warn(`[JanSetu DB] ${this.storageError} Falling back to local JSON storage.`);
       }
-      console.log('JanSetu storage ready: PostgreSQL');
-      return;
+    } else {
+      this.storageError = undefined;
     }
 
     this.storageBackend = 'json_file';

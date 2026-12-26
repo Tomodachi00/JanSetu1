@@ -65,9 +65,11 @@ const OfficerActionSchema = z.object({
 });
 
 app.get('/api/health', (_req, res) => {
+  const databaseError = store.getStorageError();
   res.json({
     ok: true,
     database: store.getStorageBackend(),
+    ...(databaseError ? { database_error: databaseError } : {}),
     gemini_configured: isGeminiConfigured(),
     historical_records: store.history.length,
   });
