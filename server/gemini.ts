@@ -147,13 +147,30 @@ Official Categories:\n${categoryListText}`;
     ai_summary: string;
   }>(interaction.output_text);
 
-  const matchedCat =
-    params.categories.find((c) => c.category_id === parsed.category_id) ??
-    params.categories[0];
+  const matchedCat = params.categories.find(
+    (c) => c.category_id.toUpperCase() === (parsed.category_id ?? '').trim().toUpperCase(),
+  );
+  const categoryUnknown = !matchedCat;
 
-  const validTaluka =
-    TALUKAS.find((t) => t.toLowerCase() === (parsed.taluka ?? '').toLowerCase()) ??
-    TALUKAS[0];
+  const validTaluka = TALUKAS.find(
+    (t) => t.toLowerCase() === (parsed.taluka ?? '').trim().toLowerCase(),
+  );
+  const talukaUnknown = !validTaluka;
+
+  const missingDetails = Array.isArray(parsed.missing_details)
+    ? parsed.missing_details.slice(0, 4)
+    : [];
+  if (categoryUnknown && !missingDetails.some((d) => /category|type/i.test(d))) {
+    missingDetails.unshift('Issue type (please select from list)');
+  }
+  if (talukaUnknown && !missingDetails.some((d) => /taluka|area/i.test(d))) {
+    missingDetails.unshift('Taluka / area (please select from list)');
+  }
+
+  let safeConfidence = Math.min(0.99, Math.max(0.2, Number(parsed.confidence.toFixed(2))));
+  if (categoryUnknown || talukaUnknown) {
+    safeConfidence = Math.min(safeConfidence, 0.55);
+  }
 
   const draft: DraftComplaint = {
     draft_id: `DRF-${Date.now().toString(36).toUpperCase()}`,
@@ -163,20 +180,22 @@ Official Categories:\n${categoryListText}`;
     raw_text: params.text?.trim() || parsed.transcript?.trim() || parsed.description,
     transcript: parsed.transcript?.trim() || undefined,
     input_mode: params.audioBase64 ? 'voice' : 'text',
-    category_id: matchedCat.category_id,
-    category_name: matchedCat.category_name,
-    subcategory: matchedCat.subcategory,
+    category_id: matchedCat?.category_id ?? '',
+    category_name: matchedCat?.category_name ?? 'Unconfirmed — Officer Review',
+    subcategory: matchedCat?.subcategory ?? 'Needs Classification',
     description: parsed.description.trim(),
-    taluka: validTaluka,
+    taluka: validTaluka ?? '',
     locality: parsed.locality?.trim() || 'Unspecified landmark',
     urgency: parsed.urgency,
     sentiment: parsed.sentiment,
-    confidence: Math.min(0.99, Math.max(0.2, Number(parsed.confidence.toFixed(2)))),
-    missing_details: Array.isArray(parsed.missing_details) ? parsed.missing_details.slice(0, 4) : [],
+    confidence: safeConfidence,
+    missing_details: missingDetails.slice(0, 5),
     follow_up_question: parsed.follow_up_question?.trim() || undefined,
     ai_summary: parsed.ai_summary?.trim() || parsed.description.slice(0, 140),
     citizen_name: params.citizenName?.trim() || undefined,
     citizen_contact: params.citizenContact?.trim() || undefined,
+    category_unknown: categoryUnknown || undefined,
+    taluka_unknown: talukaUnknown || undefined,
   };
 
   return { draft, model, latencyMs: Date.now() - start };

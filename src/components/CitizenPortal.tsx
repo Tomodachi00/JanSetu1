@@ -1,7 +1,9 @@
 import {
   AlertTriangle,
-  ArrowRight,
+  Check,
   CheckCircle2,
+  Copy,
+  KeyRound,
   Mic,
   Search,
   Send,
@@ -9,47 +11,30 @@ import {
   Square,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import { UI_STRINGS } from '../core/i18n';
 import type {
+  CitizenTicketView,
   DemoScenario,
   DraftComplaint,
-  GrievanceCategory,
-  PipelineTrace,
+  PublicBootstrapPayload,
   SupportedLanguage,
-  Ticket,
 } from '../core/types';
 import {
   confirmGrievanceDraft,
   submitCitizenAction,
   submitIntakeDraft,
+  trackCitizenTicket,
   transcribeVoiceNote,
 } from '../utils/api';
-import {
-  formatStatusLabel,
-  formatTimestamp,
-  languageLabel,
-  slaRiskLabel,
-  slaRiskTextColor,
-  statusTextColor,
-} from '../utils/format';
+import { formatTimestamp, statusTextColor } from '../utils/format';
 
 interface CitizenPortalProps {
-  categories: GrievanceCategory[];
+  lang: SupportedLanguage;
+  onChangeLang: (lang: SupportedLanguage) => void;
+  categories: PublicBootstrapPayload['categories'];
   talukas: string[];
-  tickets: Ticket[];
   demoScenarios: DemoScenario[];
-  onStateUpdated: (ticket: Ticket, trace?: PipelineTrace, ackMessage?: string) => void;
-  onRefreshState: () => Promise<void>;
-  onOpenTrace: (traceId: string) => void;
-  onOpenTicketInQueue: (refNumber: string) => void;
-}
-
-interface ChatEntry {
-  id: string;
-  role: 'citizen' | 'assistant';
-  text: string;
-  language: SupportedLanguage;
-  mode?: 'text' | 'voice';
-  timestamp: string;
+  onTicketSubmitted?: () => void;
 }
 
 interface SpeechRecognitionResultLike {
@@ -91,31 +76,25 @@ function speechLocale(lang: SupportedLanguage): string {
 }
 
 export function CitizenPortal({
+  lang,
+  onChangeLang,
   categories,
   talukas,
-  tickets,
   demoScenarios,
-  onStateUpdated,
-  onRefreshState,
-  onOpenTrace,
-  onOpenTicketInQueue,
+  onTicketSubmitted,
 }: CitizenPortalProps) {
-  const [preferredLanguage, setPreferredLanguage] = useState<SupportedLanguage>('en');
+  const t = UI_STRINGS[lang];
+
   const [inputText, setInputText] = useState('');
   const [citizenName, setCitizenName] = useState('');
   const [citizenContact, setCitizenContact] = useState('');
-  const [chatHistory, setChatHistory] = useState<ChatEntry[]>([
-    {
-      id: 'welcome',
-      role: 'assistant',
-      text: 'Describe your grievance in English, Hindi (हिन्दी), or Marathi (मराठी) — by typing or recording a voice note. I will extract a structured draft for your confirmation before submission.',
-      language: 'en',
-      timestamp: new Date().toISOString(),
-    },
-  ]);
   const [draft, setDraft] = useState<DraftComplaint | null>(null);
-  const [submittedTicket, setSubmittedTicket] = useState<Ticket | null>(null);
-  const [submittedAck, setSubmittedAck] = useState<string>('');
+  const [submittedReceipt, setSubmittedReceipt] = useState<{
+    ticket: CitizenTicketView;
+    trackingCode: string;
+    ackMessage: string;
+  } | null>(null);
+  const [copiedField, setCopiedField] = useState<'ref' | 'code' | null>(null);
   const [analyzing, setAnalyzing] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
@@ -134,19 +113,17 @@ export function CitizenPortal({
   const chunksRef = useRef<Blob[]>([]);
   const timerRef = useRef<number | null>(null);
 
-  // Ticket tracker & dispute loop state
-  const [lookupQuery, setLookupQuery] = useState('');
-  const [selectedTrackRef, setSelectedTrackRef] = useState<string>(tickets[0]?.ref_number ?? '');
+  // Private ticket tracker state (reference number + private tracking code)
+  const [trackRefInput, setTrackRefInput] = useState('');
+  const [trackCodeInput, setTrackCodeInput] = useState('');
+  const [trackedTicket, setTrackedTicket] = useState<CitizenTicketView | null>(null);
+  const [trackedCodeVerified, setTrackedCodeVerified] = useState('');
+  const [trackingBusy, setTrackingBusy] = useState(false);
+  const [trackError, setTrackError] = useState('');
+  const [trackFeedback, setTrackFeedback] = useState('');
   const [disputeOpen, setDisputeOpen] = useState(false);
   const [disputeReason, setDisputeReason] = useState('');
-  const [trackBusy, setTrackBusy] = useState(false);
-  const [trackFeedback, setTrackFeedback] = useState('');
-
-  useEffect(() => {
-    if (!selectedTrackRef && tickets.length > 0) {
-      setSelectedTrackRef(tickets[0].ref_number);
-    }
-  }, [tickets, selectedTrackRef]);
+  const [trackActionBusy, setTrackActionBusy] = useState(false);
 
   useEffect(() => {
     return () => {
@@ -164,117 +141,6 @@ export function CitizenPortal({
     };
   }, []);
 
-  const trackedTicket =
-    tickets.find((t) => t.ref_number.toLowerCase() === selectedTrackRef.toLowerCase()) ??
-    null;
-
-  const matchingTickets = lookupQuery.trim()
-    ? tickets.filter(
-        (t) =>
-          t.ref_number.toLowerCase().includes(lookupQuery.trim().toLowerCase()) ||
-          t.taluka.toLowerCase().includes(lookupQuery.trim().toLowerCase()) ||
-          t.subcategory.toLowerCase().includes(lookupQuery.trim().toLowerCase()),
-      )
-    : tickets.slice(0, 6);
-
-  const runIntakeAnalysis = async (opts: {
-    text?: string;
-    audioBase64?: string;
-    audioMimeType?: string;
-    lang?: SupportedLanguage;
-    name?: string;
-    contact?: string;
-    inputMode?: 'text' | 'voice';
-  }) => {
-    setErrorMsg('');
-    setSubmittedTicket(null);
-    setSubmittedAck('');
-    setVoiceTranscriptNotice('');
-    setAnalyzing(true);
-
-    const lang = opts.lang ?? preferredLanguage;
-    const mode = opts.inputMode ?? (opts.audioBase64 ? 'voice' : 'text');
-    if (opts.text) {
-      setChatHistory((prev) => [
-        ...prev,
-        {
-          id: `u-${Date.now()}`,
-          role: 'citizen',
-          text: opts.text!,
-          language: lang,
-          mode,
-          timestamp: new Date().toISOString(),
-        },
-      ]);
-    } else {
-      setChatHistory((prev) => [
-        ...prev,
-        {
-          id: `u-${Date.now()}`,
-          role: 'citizen',
-          text: 'Voice complaint submitted for transcription and analysis.',
-          language: lang,
-          mode: 'voice',
-          timestamp: new Date().toISOString(),
-        },
-      ]);
-    }
-
-    try {
-      const res = await submitIntakeDraft({
-        text: opts.text,
-        audioBase64: opts.audioBase64,
-        audioMimeType: opts.audioMimeType,
-        preferredLanguage: lang,
-        citizenName: opts.name ?? citizenName,
-        citizenContact: opts.contact ?? citizenContact,
-      });
-
-      setDraft({ ...res.draft, input_mode: mode });
-      setInputText('');
-      setLastInputWasVoice(false);
-
-      const assistantReply = res.draft.follow_up_question
-        ? `Draft ready (${res.draft.category_name} · ${res.draft.taluka}). ${res.draft.follow_up_question}`
-        : `Draft extracted for ${res.draft.category_name} (${res.draft.subcategory}) in ${res.draft.taluka}. Please review and confirm before submitting.`;
-
-      setChatHistory((prev) => [
-        ...prev,
-        {
-          id: `a-${Date.now()}`,
-          role: 'assistant',
-          text: assistantReply,
-          language: res.draft.language,
-          timestamp: new Date().toISOString(),
-        },
-      ]);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'Unable to analyze complaint.';
-      setErrorMsg(message);
-      setChatHistory((prev) => [
-        ...prev,
-        {
-          id: `e-${Date.now()}`,
-          role: 'assistant',
-          text: `Could not complete intake analysis: ${message}`,
-          language: lang,
-          timestamp: new Date().toISOString(),
-        },
-      ]);
-    } finally {
-      setAnalyzing(false);
-    }
-  };
-
-  const handleSubmitText = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!inputText.trim() || analyzing || transcribing || recording) return;
-    void runIntakeAnalysis({
-      text: inputText.trim(),
-      inputMode: lastInputWasVoice ? 'voice' : 'text',
-    });
-  };
-
   const stopTimer = () => {
     if (timerRef.current) {
       window.clearInterval(timerRef.current);
@@ -290,16 +156,64 @@ export function CitizenPortal({
     }, 1000);
   };
 
+  const copyValue = async (text: string, field: 'ref' | 'code') => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedField(field);
+      window.setTimeout(() => setCopiedField(null), 1800);
+    } catch {
+      // Clipboard may be unavailable in restricted contexts
+    }
+  };
+
+  const runIntakeAnalysis = async (opts: {
+    text: string;
+    preferredLang?: SupportedLanguage;
+    name?: string;
+    contact?: string;
+    inputMode?: 'text' | 'voice';
+  }) => {
+    setErrorMsg('');
+    setSubmittedReceipt(null);
+    setVoiceTranscriptNotice('');
+    setAnalyzing(true);
+
+    try {
+      const res = await submitIntakeDraft({
+        text: opts.text,
+        preferredLanguage: opts.preferredLang ?? lang,
+        citizenName: opts.name ?? citizenName,
+        citizenContact: opts.contact ?? citizenContact,
+      });
+
+      setDraft({ ...res.draft, input_mode: opts.inputMode ?? 'text' });
+      setInputText('');
+      setLastInputWasVoice(false);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to review complaint right now.');
+    } finally {
+      setAnalyzing(false);
+    }
+  };
+
+  const handleSubmitText = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!inputText.trim() || analyzing || transcribing || recording) return;
+    void runIntakeAnalysis({
+      text: inputText.trim(),
+      inputMode: lastInputWasVoice ? 'voice' : 'text',
+    });
+  };
+
   const handleStartRecording = async () => {
     setErrorMsg('');
     setVoiceTranscriptNotice('');
 
-    // Prefer live browser speech-to-text so spoken words appear immediately in the input box before analysis
     const SpeechRecCtor = getSpeechRecognitionCtor();
     if (SpeechRecCtor) {
       try {
         const recognition = new SpeechRecCtor();
-        recognition.lang = speechLocale(preferredLanguage);
+        recognition.lang = speechLocale(lang);
         recognition.continuous = true;
         recognition.interimResults = true;
         voiceBaseTextRef.current = inputText.trim();
@@ -329,9 +243,9 @@ export function CitizenPortal({
         recognition.onerror = (ev) => {
           const code = ev.error ?? '';
           if (code === 'not-allowed' || code === 'service-not-allowed') {
-            setErrorMsg('Microphone permission was denied. Allow microphone access or type your complaint.');
+            setErrorMsg('Microphone permission was denied. Allow access or type your complaint.');
           } else if (code !== 'no-speech' && code !== 'aborted') {
-            setErrorMsg(`Live speech recognition stopped (${code}). You can type or edit the text directly.`);
+            setErrorMsg(`Voice input stopped (${code}). You can type or edit directly.`);
           }
         };
 
@@ -343,7 +257,7 @@ export function CitizenPortal({
           speechRecRef.current = null;
           if (voiceFinalRef.current.trim()) {
             setLastInputWasVoice(true);
-            setVoiceTranscriptNotice('Voice captured in text above. Review or edit any word, then click Extract Draft.');
+            setVoiceTranscriptNotice(t.voiceReadyHint);
           }
         };
 
@@ -358,12 +272,11 @@ export function CitizenPortal({
         setVoiceMode(null);
         setRecording(false);
         stopTimer();
-        // Fall through to MediaRecorder + server transcription fallback
       }
     }
 
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
-      setErrorMsg('Audio recording is not supported in this browser. Please type your complaint instead.');
+      setErrorMsg('Voice recording is not supported in this browser. Please type your complaint.');
       return;
     }
 
@@ -383,7 +296,7 @@ export function CitizenPortal({
         if (ev.data.size > 0) chunksRef.current.push(ev.data);
       };
       recorder.onstop = () => {
-        stream.getTracks().forEach((t) => t.stop());
+        stream.getTracks().forEach((track) => track.stop());
         stopTimer();
         setRecording(false);
         setVoiceMode(null);
@@ -392,11 +305,11 @@ export function CitizenPortal({
         const mimeType = recorder.mimeType || 'audio/webm';
         const blob = new Blob(chunksRef.current, { type: mimeType });
         if (blob.size < 400) {
-          setErrorMsg('Recording was too short. Please record a brief voice complaint.');
+          setErrorMsg('Recording was too short. Please try again.');
           return;
         }
         setTranscribing(true);
-        setVoiceTranscriptNotice('Converting your voice note to text so you can review it before analyzing…');
+        setVoiceTranscriptNotice(t.transcribingHint);
         const reader = new FileReader();
         reader.onloadend = () => {
           const dataUrl = String(reader.result ?? '');
@@ -404,23 +317,19 @@ export function CitizenPortal({
           void transcribeVoiceNote({
             audioBase64: base64,
             audioMimeType: mimeType.split(';')[0],
-            preferredLanguage,
+            preferredLanguage: lang,
           })
             .then((res) => {
               setInputText((prev) =>
                 [prev.trim(), res.transcript.trim()].filter(Boolean).join(' '),
               );
-              setPreferredLanguage(res.language);
+              onChangeLang(res.language);
               setLastInputWasVoice(true);
-              setVoiceTranscriptNotice(
-                'Voice converted to text above. Review or edit any word, then click Extract Draft.',
-              );
+              setVoiceTranscriptNotice(t.voiceReadyHint);
             })
             .catch((err) => {
               setVoiceTranscriptNotice('');
-              setErrorMsg(
-                err instanceof Error ? err.message : 'Could not transcribe the voice recording.',
-              );
+              setErrorMsg(err instanceof Error ? err.message : 'Could not convert voice to text.');
             })
             .finally(() => {
               setTranscribing(false);
@@ -435,7 +344,7 @@ export function CitizenPortal({
       setRecording(true);
       startTimer();
     } catch {
-      setErrorMsg('Microphone permission was denied. Allow microphone access or type your complaint.');
+      setErrorMsg('Microphone permission was denied. Allow access or type your complaint.');
     }
   };
 
@@ -453,16 +362,15 @@ export function CitizenPortal({
   };
 
   const handleScenarioClick = (scenario: DemoScenario) => {
-    setPreferredLanguage(scenario.language);
+    onChangeLang(scenario.language);
     setCitizenName(scenario.citizen_name);
     setCitizenContact(scenario.citizen_contact);
     setInputText(scenario.text);
-    void runIntakeAnalysis({
-      text: scenario.text,
-      lang: scenario.language,
-      name: scenario.citizen_name,
-      contact: scenario.citizen_contact,
-    });
+    setLastInputWasVoice(false);
+    setVoiceTranscriptNotice('');
+    setSubmittedReceipt(null);
+    setDraft(null);
+    setErrorMsg('');
   };
 
   const handleConfirmSubmit = async () => {
@@ -475,73 +383,98 @@ export function CitizenPortal({
         citizen_name: citizenName.trim() || draft.citizen_name || 'Citizen Applicant',
         citizen_contact: citizenContact.trim() || draft.citizen_contact || '',
       });
-      setSubmittedTicket(res.ticket);
-      setSubmittedAck(res.ack_message ?? '');
-      setSelectedTrackRef(res.ticket.ref_number);
+      setSubmittedReceipt({
+        ticket: res.ticket,
+        trackingCode: res.tracking_code,
+        ackMessage: res.ack_message ?? '',
+      });
       setDraft(null);
-      onStateUpdated(res.ticket, res.trace, res.ack_message);
-      setChatHistory((prev) => [
-        ...prev,
-        {
-          id: `c-${Date.now()}`,
-          role: 'assistant',
-          text:
-            res.ack_message ||
-            `Submitted as ${res.ticket.ref_number} (${formatStatusLabel(res.ticket.status)}). Routed to ${res.ticket.department_name}.`,
-          language: res.ticket.language,
-          timestamp: new Date().toISOString(),
-        },
-      ]);
+      // Pre-fill private tracking card so the citizen can immediately verify or reopen their own complaint
+      setTrackRefInput(res.ticket.ref_number);
+      setTrackCodeInput(res.tracking_code);
+      setTrackedTicket(res.ticket);
+      setTrackedCodeVerified(res.tracking_code);
+      setTrackError('');
+      setTrackFeedback('');
+      setDisputeOpen(false);
+      onTicketSubmitted?.();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to confirm and submit ticket.');
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to submit complaint.');
     } finally {
       setConfirming(false);
     }
   };
 
-  const handleCitizenConfirmResolution = async () => {
-    if (!trackedTicket || trackBusy) return;
-    setTrackBusy(true);
+  const handleTrackLookup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!trackRefInput.trim() || !trackCodeInput.trim() || trackingBusy) return;
+    setTrackingBusy(true);
+    setTrackError('');
     setTrackFeedback('');
+    setDisputeOpen(false);
     try {
-      await submitCitizenAction({
-        refNumber: trackedTicket.ref_number,
-        action: 'confirm',
+      const res = await trackCitizenTicket({
+        refNumber: trackRefInput.trim(),
+        trackingCode: trackCodeInput.trim(),
       });
-      await onRefreshState();
-      setTrackFeedback(`Thank you — resolution for ${trackedTicket.ref_number} has been confirmed.`);
+      setTrackedTicket(res.ticket);
+      setTrackedCodeVerified(trackCodeInput.trim());
     } catch (err) {
-      setTrackFeedback(err instanceof Error ? err.message : 'Could not confirm resolution.');
+      setTrackedTicket(null);
+      setTrackedCodeVerified('');
+      setTrackError(err instanceof Error ? err.message : t.trackNotFound);
     } finally {
-      setTrackBusy(false);
+      setTrackingBusy(false);
     }
   };
 
-  const handleCitizenDisputeSubmit = async (e: React.FormEvent) => {
+  const handleCitizenConfirm = async () => {
+    if (!trackedTicket || !trackedCodeVerified || trackActionBusy) return;
+    setTrackActionBusy(true);
+    setTrackFeedback('');
+    setTrackError('');
+    try {
+      const res = await submitCitizenAction({
+        refNumber: trackedTicket.ref_number,
+        trackingCode: trackedCodeVerified,
+        action: 'confirm',
+      });
+      setTrackedTicket(res.ticket);
+      setTrackFeedback(t.confirmedThanks);
+      onTicketSubmitted?.();
+    } catch (err) {
+      setTrackError(err instanceof Error ? err.message : 'Could not update status.');
+    } finally {
+      setTrackActionBusy(false);
+    }
+  };
+
+  const handleCitizenDispute = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!trackedTicket || trackBusy) return;
+    if (!trackedTicket || !trackedCodeVerified || trackActionBusy) return;
     if (disputeReason.trim().length < 5) {
-      setTrackFeedback('Please enter at least 5 characters describing why the issue is unresolved.');
+      setTrackError(t.disputePrompt);
       return;
     }
-    setTrackBusy(true);
+    setTrackActionBusy(true);
     setTrackFeedback('');
+    setTrackError('');
     try {
-      await submitCitizenAction({
+      const res = await submitCitizenAction({
         refNumber: trackedTicket.ref_number,
+        trackingCode: trackedCodeVerified,
         action: 'dispute',
         reason: disputeReason.trim(),
       });
-      await onRefreshState();
+      setTrackedTicket(res.ticket);
       setDisputeReason('');
       setDisputeOpen(false);
-      setTrackFeedback(
-        `${trackedTicket.ref_number} reopened automatically as Disputed and escalated for Human Review.`,
-      );
+      setTrackFeedback(t.statusMap[res.ticket.status]);
+      onTicketSubmitted?.();
     } catch (err) {
-      setTrackFeedback(err instanceof Error ? err.message : 'Could not reopen ticket.');
+      setTrackError(err instanceof Error ? err.message : 'Could not reopen complaint.');
     } finally {
-      setTrackBusy(false);
+      setTrackActionBusy(false);
     }
   };
 
@@ -549,166 +482,84 @@ export function CitizenPortal({
     ? categories.find((c) => c.category_id === draft.category_id)
     : undefined;
 
-  return (
-    <div className="space-y-6">
-      <section className="space-y-1.5">
-        <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl text-balance">
-          File or track a public grievance
-        </h1>
-        <p className="max-w-2xl text-sm text-slate-600 leading-relaxed">
-          Speak or write naturally in English, Hindi, or Marathi. JanSetu extracts a structured draft, checks safety and privacy policy, retrieves historical precedents, and asks for your confirmation before dispatch.
-        </p>
-      </section>
+  const hasUnknownField = Boolean(
+    draft && (!draft.category_id || draft.category_unknown || !draft.taluka || draft.taluka_unknown),
+  );
 
-      {/* Quick Demo Scenario Launchers */}
-      <section className="space-y-2.5" aria-label="Demo scenario starters">
-        <div className="flex items-center justify-between gap-4">
-          <h2 className="text-sm font-semibold text-slate-900">Quick demo scenarios</h2>
-          <span className="text-xs text-slate-500">Click to run live intake pipeline</span>
+  const urgencyLabel = (level: DraftComplaint['urgency']) => {
+    if (level === 'critical') return t.urgencyCritical;
+    if (level === 'high') return t.urgencyHigh;
+    if (level === 'medium') return t.urgencyMedium;
+    return t.urgencyLow;
+  };
+
+  return (
+    <div className="space-y-5">
+      {/* Compact Header — keeps the complaint box above the fold on mobile */}
+      <section className="flex flex-wrap items-end justify-between gap-3">
+        <div className="space-y-1 min-w-0">
+          <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl text-balance">
+            {t.heroTitle}
+          </h1>
+          <p className="max-w-2xl text-sm text-slate-600 leading-relaxed">
+            {t.heroSubtitle}
+          </p>
         </div>
-        <div className="grid gap-3 md:grid-cols-3">
-          {demoScenarios.map((sc) => (
+
+        <div
+          className="flex items-center gap-1 rounded-lg bg-slate-200/70 p-1 shrink-0"
+          role="group"
+          aria-label="Language"
+        >
+          {(['en', 'hi', 'mr'] as SupportedLanguage[]).map((code) => (
             <button
-              key={sc.id}
+              key={code}
               type="button"
-              onClick={() => handleScenarioClick(sc)}
-              disabled={analyzing}
-              className="group flex flex-col items-start gap-1 rounded-lg border border-slate-200 bg-white p-3.5 text-left hover:border-blue-700 hover:bg-blue-50/30 disabled:opacity-60 transition-colors"
+              onClick={() => onChangeLang(code)}
+              className={`rounded-md px-2.5 py-1 text-xs font-semibold transition-colors whitespace-nowrap ${
+                lang === code
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
             >
-              <span className="text-sm font-semibold text-slate-900 group-hover:text-blue-900">
-                {sc.label}
-              </span>
-              <span className="text-xs text-slate-500">{sc.subtitle}</span>
-              <span className="mt-0.5 text-xs text-slate-600 leading-relaxed">
-                {sc.expected_outcome}
-              </span>
+              {code === 'en' ? 'English' : code === 'hi' ? 'हिन्दी' : 'मराठी'}
             </button>
           ))}
         </div>
       </section>
 
-      {/* Main Split: Conversational Intake + Draft/Receipt Panel */}
-      <div className="grid gap-5 lg:grid-cols-12 items-stretch">
-        {/* Left: Chat Intake Surface */}
-        <section className="lg:col-span-7 flex flex-col rounded-xl border border-slate-200 bg-white overflow-hidden">
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-3">
-            <h2 className="text-sm font-semibold text-slate-900">Conversational Intake</h2>
-            <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1" role="group" aria-label="Preferred language">
-              {(['en', 'hi', 'mr'] as SupportedLanguage[]).map((lang) => (
-                <button
-                  key={lang}
-                  type="button"
-                  onClick={() => setPreferredLanguage(lang)}
-                  className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
-                    preferredLanguage === lang
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  {lang === 'en' ? 'English' : lang === 'hi' ? 'हिन्दी' : 'मराठी'}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="max-h-[300px] min-h-[168px] flex-1 space-y-3 overflow-y-auto px-5 py-4">
-            {chatHistory.map((entry) => (
-              <div
-                key={entry.id}
-                className={`flex flex-col ${entry.role === 'citizen' ? 'items-end' : 'items-start'}`}
+      {/* Main Split: Complaint Box FIRST (above the fold on mobile) + Review/Receipt Panel */}
+      <div className="grid gap-5 lg:grid-cols-12 items-start">
+        {/* Complaint Box */}
+        <section className="lg:col-span-7 rounded-xl border border-slate-200 bg-white overflow-hidden">
+          <div className="flex items-center justify-between gap-3 border-b border-slate-100 px-5 py-3">
+            <h2 className="text-sm font-semibold text-slate-900">{t.intakeHeading}</h2>
+            {inputText && !recording && !transcribing && (
+              <button
+                type="button"
+                onClick={() => {
+                  setInputText('');
+                  setLastInputWasVoice(false);
+                  setVoiceTranscriptNotice('');
+                }}
+                className="text-xs font-medium text-slate-500 hover:text-slate-800"
               >
-                <div className="mb-1 flex items-center gap-2 text-xs text-slate-500">
-                  <span>{entry.role === 'citizen' ? 'You' : 'JanSetu Intake'}</span>
-                  <span aria-hidden="true">·</span>
-                  <span>{languageLabel(entry.language).split(' ')[0]}</span>
-                  {entry.mode === 'voice' && (
-                    <>
-                      <span aria-hidden="true">·</span>
-                      <span>Voice</span>
-                    </>
-                  )}
-                  <span aria-hidden="true">·</span>
-                  <span className="tabular-nums">{formatTimestamp(entry.timestamp)}</span>
-                </div>
-                <div
-                  className={`max-w-[88%] rounded-xl px-4 py-3 text-sm leading-relaxed ${
-                    entry.role === 'citizen'
-                      ? 'bg-blue-900 text-white'
-                      : 'bg-slate-100 text-slate-800'
-                  }`}
-                >
-                  {entry.text}
-                </div>
-              </div>
-            ))}
-
-            {analyzing && (
-              <div className="flex flex-col items-start">
-                <div className="mb-1 text-xs text-slate-500">JanSetu Intake</div>
-                <div className="rounded-xl bg-slate-100 px-4 py-3 text-sm text-slate-600">
-                  Extracting structured grievance details and checking policy flags…
-                </div>
-              </div>
+                {t.clearBtn}
+              </button>
             )}
           </div>
 
-          {errorMsg && (
-            <div className="mx-5 mb-3 flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-800" role="alert">
-              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-700" aria-hidden="true" />
-              <span>{errorMsg}</span>
-            </div>
-          )}
-
-          <form onSubmit={handleSubmitText} className="border-t border-slate-200 p-4 space-y-3 bg-slate-50/60">
-            <div className="grid gap-2.5 sm:grid-cols-2">
-              <div>
-                <label htmlFor="citizen-name" className="sr-only">Your name (optional)</label>
-                <input
-                  id="citizen-name"
-                  type="text"
-                  value={citizenName}
-                  onChange={(e) => setCitizenName(e.target.value)}
-                  placeholder="Your name (optional, masked if sensitive)"
-                  className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-100"
-                />
-              </div>
-              <div>
-                <label htmlFor="citizen-contact" className="sr-only">Phone or email (optional)</label>
-                <input
-                  id="citizen-contact"
-                  type="text"
-                  value={citizenContact}
-                  onChange={(e) => setCitizenContact(e.target.value)}
-                  placeholder="Mobile / email for status alerts"
-                  className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-100"
-                />
-              </div>
-            </div>
-
+          <form onSubmit={handleSubmitText} className="p-4 sm:p-5 space-y-3.5">
             <div>
-              <div className="mb-1 flex items-center justify-between gap-2">
-                <label htmlFor="complaint-input" className="text-xs font-medium text-slate-600">
-                  {recording && voiceMode === 'live'
-                    ? 'Listening — live voice transcript (editable after stopping)'
-                    : 'Complaint text (type or speak)'}
-                </label>
-                {inputText && !recording && !transcribing && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setInputText('');
-                      setLastInputWasVoice(false);
-                      setVoiceTranscriptNotice('');
-                    }}
-                    className="text-xs text-slate-500 hover:text-slate-800"
-                  >
-                    Clear
-                  </button>
-                )}
-              </div>
+              <label
+                htmlFor="complaint-input"
+                className="block text-xs font-medium text-slate-700 mb-1.5"
+              >
+                {recording && voiceMode === 'live' ? t.complaintLabelLive : t.complaintLabel}
+              </label>
               <textarea
                 id="complaint-input"
-                rows={3}
+                rows={4}
                 value={inputText}
                 onChange={(e) => {
                   setInputText(e.target.value);
@@ -716,13 +567,7 @@ export function CitizenPortal({
                     setLastInputWasVoice(false);
                   }
                 }}
-                placeholder={
-                  preferredLanguage === 'mr'
-                    ? 'तुमची तक्रार येथे लिहा किंवा माइक बटणावर क्लिक करून बोला...'
-                    : preferredLanguage === 'hi'
-                      ? 'अपनी शिकायत यहाँ लिखें या माइक दबाकर बोलें...'
-                      : 'Describe the issue, landmark, and taluka in English, Hindi, or Marathi…'
-                }
+                placeholder={t.complaintPlaceholder}
                 className={`w-full resize-none rounded-lg border bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 ${
                   recording
                     ? 'border-blue-600 ring-2 ring-blue-100'
@@ -738,35 +583,74 @@ export function CitizenPortal({
                 >
                   {recording
                     ? voiceMode === 'live'
-                      ? 'Speaking? Words appear live above. Click Stop when done to review before analyzing.'
-                      : 'Recording voice note… click Stop when done to convert speech to text before analyzing.'
+                      ? t.listeningHint
+                      : t.recordingAudioHint
                     : voiceTranscriptNotice}
                 </p>
               )}
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="grid gap-2.5 sm:grid-cols-2">
+              <div>
+                <label htmlFor="citizen-name" className="sr-only">
+                  {t.namePlaceholder}
+                </label>
+                <input
+                  id="citizen-name"
+                  type="text"
+                  value={citizenName}
+                  onChange={(e) => setCitizenName(e.target.value)}
+                  placeholder={t.namePlaceholder}
+                  className="w-full rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:bg-white focus:border-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-100"
+                />
+              </div>
+              <div>
+                <label htmlFor="citizen-contact" className="sr-only">
+                  {t.contactPlaceholder}
+                </label>
+                <input
+                  id="citizen-contact"
+                  type="text"
+                  value={citizenContact}
+                  onChange={(e) => setCitizenContact(e.target.value)}
+                  placeholder={t.contactPlaceholder}
+                  className="w-full rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:bg-white focus:border-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-100"
+                />
+              </div>
+            </div>
+
+            {errorMsg && (
+              <div
+                className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-800"
+                role="alert"
+              >
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-700" aria-hidden="true" />
+                <span>{errorMsg}</span>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2.5 pt-1">
               {!recording ? (
                 <button
                   type="button"
                   onClick={handleStartRecording}
                   disabled={analyzing || transcribing}
-                  className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-60 transition-colors whitespace-nowrap"
+                  className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60 transition-colors whitespace-nowrap"
                 >
-                  <Mic className="h-3.5 w-3.5 text-blue-800" aria-hidden="true" />
-                  <span>{transcribing ? 'Transcribing…' : 'Speak (Voice to Text)'}</span>
+                  <Mic className="h-4 w-4 text-blue-800" aria-hidden="true" />
+                  <span>{transcribing ? t.transcribingBtn : t.speakBtn}</span>
                 </button>
               ) : (
                 <button
                   type="button"
                   onClick={handleStopRecording}
-                  className="inline-flex items-center gap-2 rounded-lg bg-red-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-red-800 transition-colors whitespace-nowrap tabular-nums"
+                  className="inline-flex items-center gap-2 rounded-lg bg-red-700 px-3.5 py-2.5 text-xs font-semibold text-white hover:bg-red-800 transition-colors whitespace-nowrap tabular-nums"
                 >
                   <Square className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
                   <span>
                     {voiceMode === 'live'
-                      ? `Stop Speaking (${recordSeconds}s)`
-                      : `Stop & Transcribe (${recordSeconds}s)`}
+                      ? `${t.stopSpeakingBtn} (${recordSeconds}s)`
+                      : `${t.stopTranscribeBtn} (${recordSeconds}s)`}
                   </span>
                 </button>
               )}
@@ -774,68 +658,109 @@ export function CitizenPortal({
               <button
                 type="submit"
                 disabled={analyzing || transcribing || recording || !inputText.trim()}
-                className="inline-flex items-center gap-2 rounded-lg bg-blue-900 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-50 transition-colors whitespace-nowrap"
+                className="inline-flex items-center gap-2 rounded-lg bg-blue-900 px-5 py-2.5 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-50 transition-colors whitespace-nowrap"
               >
                 <Send className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>{analyzing ? 'Analyzing…' : 'Extract Draft'}</span>
+                <span>{analyzing ? t.analyzingBtn : t.analyzeBtn}</span>
               </button>
             </div>
+
+            {analyzing && (
+              <p className="text-xs text-blue-800" role="status">
+                {t.extractingMsg}
+              </p>
+            )}
           </form>
+
+          {/* Compact example starters moved BELOW the complaint box */}
+          <div className="border-t border-slate-100 bg-slate-50/70 px-4 py-3 sm:px-5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-medium text-slate-500">{t.sampleLabel}</span>
+              {demoScenarios.map((sc) => (
+                <button
+                  key={sc.id}
+                  type="button"
+                  onClick={() => handleScenarioClick(sc)}
+                  disabled={analyzing || recording}
+                  className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:border-blue-700 hover:text-blue-900 disabled:opacity-60 transition-colors"
+                >
+                  {sc.label}
+                </button>
+              ))}
+            </div>
+          </div>
         </section>
 
-        {/* Right: Structured Draft Confirmation or Submission Receipt */}
-        <section className="lg:col-span-5 rounded-xl border border-slate-200 bg-white p-5 space-y-5">
+        {/* Right: Review Draft / Private Receipt / Plain-Language Help */}
+        <section className="lg:col-span-5 rounded-xl border border-slate-200 bg-white p-5 space-y-4">
           {draft ? (
             <div className="space-y-4">
-              <div className="flex items-start justify-between gap-2 border-b border-slate-100 pb-3">
-                <div>
-                  <h2 className="text-sm font-semibold text-slate-900">Review & Confirm Draft</h2>
-                  <p className="mt-0.5 text-xs text-slate-500">
-                    Edit any field before final submission · AI confidence{' '}
-                    <span className="font-mono tabular-nums font-medium text-slate-700">
-                      {Math.round(draft.confidence * 100)}%
-                    </span>
-                  </p>
-                </div>
-                <span className="text-xs font-mono text-slate-500 tabular-nums">{draft.draft_id}</span>
+              <div className="border-b border-slate-100 pb-3">
+                <h2 className="text-sm font-semibold text-slate-900">{t.draftHeading}</h2>
+                <p className="mt-0.5 text-xs text-slate-500">{t.draftSub}</p>
               </div>
 
               {(selectedCategory?.is_sensitive || selectedCategory?.identity_hidden) && (
                 <div className="flex items-start gap-2.5 rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-900">
                   <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-red-700" aria-hidden="true" />
                   <div className="space-y-0.5">
-                    <div className="font-semibold">Sensitive Policy Safeguard Active</div>
-                    <p className="text-red-800">
-                      Your identity will be masked and this case will be routed strictly to Human Officer Review (never auto-closed).
-                    </p>
+                    <div className="font-semibold">{t.privateNoticeTitle}</div>
+                    <p className="text-red-800 leading-relaxed">{t.privateNoticeBody}</p>
                   </div>
                 </div>
               )}
 
-              <div className="space-y-3 text-sm">
+              {hasUnknownField && (
+                <div className="flex items-start gap-2.5 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+                  <div className="space-y-0.5">
+                    <div className="font-semibold">{t.unknownFieldsTitle}</div>
+                    <p className="text-amber-800 leading-relaxed">{t.unknownFieldsBody}</p>
+                  </div>
+                </div>
+              )}
+
+              <div className="space-y-3">
                 <div>
                   <label htmlFor="draft-category" className="block text-xs font-medium text-slate-600 mb-1">
-                    Category
+                    {t.categoryLabel}
                   </label>
                   <select
                     id="draft-category"
                     value={draft.category_id}
                     onChange={(e) => {
-                      const cat = categories.find((c) => c.category_id === e.target.value);
+                      const val = e.target.value;
+                      if (!val) {
+                        setDraft({
+                          ...draft,
+                          category_id: '',
+                          category_name: '',
+                          subcategory: '',
+                          category_unknown: true,
+                        });
+                        return;
+                      }
+                      const cat = categories.find((c) => c.category_id === val);
                       if (cat) {
                         setDraft({
                           ...draft,
                           category_id: cat.category_id,
                           category_name: cat.category_name,
                           subcategory: cat.subcategory,
+                          category_unknown: false,
                         });
                       }
                     }}
-                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-blue-700 focus:outline-none"
+                    className={`w-full rounded-lg border bg-white px-3 py-2 text-xs text-slate-900 focus:border-blue-700 focus:outline-none ${
+                      !draft.category_id || draft.category_unknown
+                        ? 'border-amber-400'
+                        : 'border-slate-200'
+                    }`}
                   >
+                    <option value="">{t.selectCategoryPlaceholder}</option>
                     {categories.map((cat) => (
                       <option key={cat.category_id} value={cat.category_id}>
-                        {cat.category_id} — {cat.category_name}: {cat.subcategory}
+                        {cat.category_name} — {cat.subcategory}
                       </option>
                     ))}
                   </select>
@@ -844,24 +769,35 @@ export function CitizenPortal({
                 <div className="grid gap-3 sm:grid-cols-2">
                   <div>
                     <label htmlFor="draft-taluka" className="block text-xs font-medium text-slate-600 mb-1">
-                      Taluka
+                      {t.talukaLabel}
                     </label>
                     <select
                       id="draft-taluka"
                       value={draft.taluka}
-                      onChange={(e) => setDraft({ ...draft, taluka: e.target.value })}
-                      className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-blue-700 focus:outline-none"
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          taluka: e.target.value,
+                          taluka_unknown: !e.target.value,
+                        })
+                      }
+                      className={`w-full rounded-lg border bg-white px-3 py-2 text-xs text-slate-900 focus:border-blue-700 focus:outline-none ${
+                        !draft.taluka || draft.taluka_unknown
+                          ? 'border-amber-400'
+                          : 'border-slate-200'
+                      }`}
                     >
-                      {talukas.map((t) => (
-                        <option key={t} value={t}>
-                          {t}
+                      <option value="">{t.selectTalukaPlaceholder}</option>
+                      {talukas.map((tal) => (
+                        <option key={tal} value={tal}>
+                          {tal}
                         </option>
                       ))}
                     </select>
                   </div>
                   <div>
                     <label htmlFor="draft-urgency" className="block text-xs font-medium text-slate-600 mb-1">
-                      Urgency
+                      {t.urgencyLabel}
                     </label>
                     <select
                       id="draft-urgency"
@@ -871,17 +807,17 @@ export function CitizenPortal({
                       }
                       className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-blue-700 focus:outline-none"
                     >
-                      <option value="low">Low</option>
-                      <option value="medium">Medium</option>
-                      <option value="high">High</option>
-                      <option value="critical">Critical</option>
+                      <option value="low">{urgencyLabel('low')}</option>
+                      <option value="medium">{urgencyLabel('medium')}</option>
+                      <option value="high">{urgencyLabel('high')}</option>
+                      <option value="critical">{urgencyLabel('critical')}</option>
                     </select>
                   </div>
                 </div>
 
                 <div>
                   <label htmlFor="draft-locality" className="block text-xs font-medium text-slate-600 mb-1">
-                    Landmark / Ward
+                    {t.landmarkLabel}
                   </label>
                   <input
                     id="draft-locality"
@@ -894,7 +830,7 @@ export function CitizenPortal({
 
                 <div>
                   <label htmlFor="draft-description" className="block text-xs font-medium text-slate-600 mb-1">
-                    Structured Description
+                    {t.descriptionLabel}
                   </label>
                   <textarea
                     id="draft-description"
@@ -907,13 +843,13 @@ export function CitizenPortal({
 
                 {draft.missing_details.length > 0 && (
                   <div className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
-                    <span className="font-semibold">Optional missing details:</span>{' '}
+                    <span className="font-semibold">{t.missingDetailsLabel}:</span>{' '}
                     {draft.missing_details.join(', ')}
                   </div>
                 )}
               </div>
 
-              <div className="flex items-center gap-2.5 pt-2">
+              <div className="flex items-center gap-2.5 pt-1">
                 <button
                   type="button"
                   onClick={handleConfirmSubmit}
@@ -921,7 +857,7 @@ export function CitizenPortal({
                   className="flex-1 inline-flex items-center justify-center gap-2 rounded-lg bg-blue-900 px-4 py-2.5 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-60 transition-colors whitespace-nowrap"
                 >
                   <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
-                  <span>{confirming ? 'Submitting Pipeline…' : 'Confirm & Submit Grievance'}</span>
+                  <span>{confirming ? t.submittingBtn : t.confirmSubmitBtn}</span>
                 </button>
                 <button
                   type="button"
@@ -929,297 +865,293 @@ export function CitizenPortal({
                   disabled={confirming}
                   className="rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-xs font-medium text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap"
                 >
-                  Discard
+                  {t.discardBtn}
                 </button>
               </div>
             </div>
-          ) : submittedTicket ? (
+          ) : submittedReceipt ? (
             <div className="space-y-4">
-              <div className="border-b border-slate-100 pb-3">
-                <div className="text-xs font-medium text-emerald-700">Submission Registered</div>
-                <h2 className="mt-1 font-mono text-xl font-bold text-slate-900 tabular-nums">
-                  {submittedTicket.ref_number}
-                </h2>
-                <div className="mt-1 text-xs text-slate-500">
-                  <span className={`font-semibold ${statusTextColor(submittedTicket.status)}`}>
-                    {formatStatusLabel(submittedTicket.status)}
-                  </span>
-                  <span className="mx-1.5" aria-hidden="true">·</span>
-                  <span>{submittedTicket.department_name}</span>
+              <div className="flex items-center gap-2 text-emerald-700">
+                <CheckCircle2 className="h-5 w-5 shrink-0" aria-hidden="true" />
+                <h2 className="text-sm font-semibold">{t.receiptTitle}</h2>
+              </div>
+
+              <p className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900 leading-relaxed">
+                {t.receiptSaveCodeNote}
+              </p>
+
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5">
+                  <div>
+                    <div className="text-[11px] font-medium text-slate-500">{t.refNumberLabel}</div>
+                    <div className="font-mono text-base font-bold text-slate-900 tabular-nums">
+                      {submittedReceipt.ticket.ref_number}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void copyValue(submittedReceipt.ticket.ref_number, 'ref')}
+                    className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                  >
+                    {copiedField === 'ref' ? (
+                      <Check className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                    )}
+                    <span>{copiedField === 'ref' ? t.copiedBtn : t.copyBtn}</span>
+                  </button>
+                </div>
+
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-blue-200 bg-blue-50/70 px-3.5 py-2.5">
+                  <div>
+                    <div className="flex items-center gap-1 text-[11px] font-medium text-blue-800">
+                      <KeyRound className="h-3 w-3" aria-hidden="true" />
+                      <span>{t.trackingCodeLabel}</span>
+                    </div>
+                    <div className="font-mono text-base font-bold text-blue-950 tabular-nums">
+                      {submittedReceipt.trackingCode}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void copyValue(submittedReceipt.trackingCode, 'code')}
+                    className="inline-flex items-center gap-1 rounded-md border border-blue-200 bg-white px-2.5 py-1.5 text-xs font-medium text-blue-900 hover:bg-blue-50"
+                  >
+                    {copiedField === 'code' ? (
+                      <Check className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                    )}
+                    <span>{copiedField === 'code' ? t.copiedBtn : t.copyBtn}</span>
+                  </button>
                 </div>
               </div>
 
-              {submittedAck && (
-                <p className="text-sm text-slate-700 leading-relaxed bg-slate-50 rounded-lg px-3.5 py-3 border border-slate-200">
-                  {submittedAck}
+              {submittedReceipt.ackMessage && (
+                <p className="text-xs text-slate-700 leading-relaxed bg-slate-50 rounded-lg px-3.5 py-2.5 border border-slate-100">
+                  {submittedReceipt.ackMessage}
                 </p>
               )}
 
               <dl className="divide-y divide-slate-100 text-xs">
                 <div className="flex justify-between gap-4 py-2">
-                  <dt className="text-slate-500">Citizen Display</dt>
-                  <dd className="font-medium text-slate-900 text-right">{submittedTicket.citizen_display_name}</dd>
+                  <dt className="text-slate-500">{t.statusLabel}</dt>
+                  <dd className={`font-semibold text-right ${statusTextColor(submittedReceipt.ticket.status)}`}>
+                    {t.statusMap[submittedReceipt.ticket.status]}
+                  </dd>
                 </div>
                 <div className="flex justify-between gap-4 py-2">
-                  <dt className="text-slate-500">Policy Decision</dt>
+                  <dt className="text-slate-500">{t.departmentLabel}</dt>
                   <dd className="font-medium text-slate-900 text-right">
-                    {submittedTicket.policy_gate.action.replace(/_/g, ' ')}
+                    {submittedReceipt.ticket.department_name}
                   </dd>
                 </div>
                 <div className="flex justify-between gap-4 py-2">
-                  <dt className="text-slate-500">Root Incident Cluster</dt>
-                  <dd className="font-mono text-slate-900 text-right tabular-nums">
-                    {submittedTicket.root_incident_id ?? 'Unique incident'}
-                  </dd>
-                </div>
-                <div className="flex justify-between gap-4 py-2">
-                  <dt className="text-slate-500">SLA Outlook</dt>
-                  <dd className={`font-semibold text-right ${slaRiskTextColor(submittedTicket.sla_prediction.risk_level)}`}>
-                    {slaRiskLabel(submittedTicket.sla_prediction.risk_level)} · {submittedTicket.sla_prediction.sla_days}d target
-                  </dd>
-                </div>
-                <div className="flex justify-between gap-4 py-2">
-                  <dt className="text-slate-500">RAG Evidence Matched</dt>
-                  <dd className="font-mono text-slate-900 text-right tabular-nums">
-                    {submittedTicket.rag_evidence.length} past cases
+                  <dt className="text-slate-500">{t.expectedTimelineLabel}</dt>
+                  <dd className="font-medium text-slate-900 text-right tabular-nums">
+                    {submittedReceipt.ticket.sla_days} {t.daysWord}
                   </dd>
                 </div>
               </dl>
 
-              <div className="flex flex-wrap gap-2 pt-1">
-                <button
-                  type="button"
-                  onClick={() => onOpenTrace(submittedTicket.trace_id)}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-blue-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-800 transition-colors whitespace-nowrap"
-                >
-                  <span>Inspect Pipeline Trace</span>
-                  <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onOpenTicketInQueue(submittedTicket.ref_number)}
-                  className="rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap"
-                >
-                  View in Officer Queue
-                </button>
-              </div>
+              <button
+                type="button"
+                onClick={() => setSubmittedReceipt(null)}
+                className="w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                {t.fileAnotherBtn}
+              </button>
             </div>
           ) : (
-            <div className="space-y-3 py-6 text-sm text-slate-600">
-              <h2 className="text-sm font-semibold text-slate-900">Draft Review Panel</h2>
-              <p className="text-xs leading-relaxed text-slate-500">
-                Submit a text or voice complaint on the left—or click any quick demo scenario above. Nothing is filed until you verify the extracted category, location, and safety flags.
-              </p>
-              <div className="border-t border-slate-100 pt-4 space-y-2 text-xs text-slate-600">
-                <div className="font-medium text-slate-800">Built-in Citizen Safeguards</div>
-                <p>1. Zero silent drops — every duplicate still keeps a unique reference number.</p>
-                <p>2. Sensitive or bribery complaints automatically hide your identity and require human review.</p>
-                <p>3. You can dispute any resolved ticket below to reopen it instantly.</p>
+            <div className="space-y-3 py-2 text-sm text-slate-600">
+              <h2 className="text-sm font-semibold text-slate-900">{t.draftEmptyTitle}</h2>
+              <p className="text-xs leading-relaxed text-slate-500">{t.draftEmptyBody}</p>
+              <div className="border-t border-slate-100 pt-3.5 space-y-2 text-xs text-slate-600 leading-relaxed">
+                <div className="font-semibold text-slate-800">{t.safeguardTitle}</div>
+                <p>1. {t.safeguard1}</p>
+                <p>2. {t.safeguard2}</p>
+                <p>3. {t.safeguard3}</p>
               </div>
             </div>
           )}
         </section>
       </div>
 
-      {/* Citizen Ticket Lookup + Confirm / Dispute Loop */}
-      <section className="rounded-xl border border-slate-200 bg-white p-5 space-y-5">
-        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-100 pb-4">
-          <div>
-            <h2 className="text-base font-semibold text-slate-900">Track Grievance & Dispute Resolution</h2>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Select a reference number to check status, confirm closure, or dispute to automatically reopen for human review.
-            </p>
-          </div>
-          <div className="relative w-full sm:w-64">
-            <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" aria-hidden="true" />
-            <label htmlFor="ticket-lookup" className="sr-only">Search by reference number or taluka</label>
-            <input
-              id="ticket-lookup"
-              type="text"
-              value={lookupQuery}
-              onChange={(e) => setLookupQuery(e.target.value)}
-              placeholder="Search GRV-2026-… or taluka"
-              className="w-full rounded-lg border border-slate-200 bg-slate-50 pl-9 pr-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:bg-white focus:border-blue-700 focus:outline-none"
-            />
-          </div>
+      {/* Private "Track my complaint" Box */}
+      <section className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
+        <div>
+          <h2 className="text-base font-semibold text-slate-900">{t.trackHeading}</h2>
+          <p className="text-xs text-slate-500 mt-0.5">{t.trackSub}</p>
         </div>
 
-        <div className="grid gap-6 lg:grid-cols-12">
-          <div className="lg:col-span-5 space-y-1.5">
-            {matchingTickets.length === 0 ? (
-              <p className="text-xs text-slate-500 py-4">No matching grievance reference numbers found.</p>
-            ) : (
-              matchingTickets.map((t) => {
-                const active = trackedTicket?.ref_number === t.ref_number;
-                return (
-                  <button
-                    key={t.ref_number}
-                    type="button"
-                    onClick={() => {
-                      setSelectedTrackRef(t.ref_number);
-                      setDisputeOpen(false);
-                      setTrackFeedback('');
-                    }}
-                    className={`flex w-full flex-col items-start rounded-lg border px-3.5 py-2.5 text-left transition-colors ${
-                      active
-                        ? 'border-blue-700 bg-blue-50/40'
-                        : 'border-slate-200 bg-white hover:bg-slate-50'
-                    }`}
-                  >
-                    <div className="flex w-full items-center justify-between gap-2 text-xs">
-                      <span className="font-mono font-semibold text-slate-900 tabular-nums">
-                        {t.ref_number}
-                      </span>
-                      <span className={`font-medium ${statusTextColor(t.status)}`}>
-                        {formatStatusLabel(t.status)}
-                      </span>
-                    </div>
-                    <div className="mt-0.5 text-xs text-slate-500 truncate w-full">
-                      {t.subcategory} · {t.taluka}
-                    </div>
-                  </button>
-                );
-              })
-            )}
+        <form onSubmit={handleTrackLookup} className="grid gap-3 sm:grid-cols-[1fr_1fr_auto] items-end">
+          <div>
+            <label htmlFor="track-ref" className="block text-xs font-medium text-slate-600 mb-1">
+              {t.refNumberLabel}
+            </label>
+            <input
+              id="track-ref"
+              type="text"
+              value={trackRefInput}
+              onChange={(e) => setTrackRefInput(e.target.value)}
+              placeholder={t.trackRefPlaceholder}
+              className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-mono text-slate-900 placeholder:font-sans placeholder:text-slate-400 focus:bg-white focus:border-blue-700 focus:outline-none"
+            />
           </div>
+          <div>
+            <label htmlFor="track-code" className="block text-xs font-medium text-slate-600 mb-1">
+              {t.trackingCodeLabel}
+            </label>
+            <input
+              id="track-code"
+              type="text"
+              value={trackCodeInput}
+              onChange={(e) => setTrackCodeInput(e.target.value)}
+              placeholder={t.trackCodePlaceholder}
+              className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-mono text-slate-900 placeholder:font-sans placeholder:text-slate-400 focus:bg-white focus:border-blue-700 focus:outline-none"
+            />
+          </div>
+          <button
+            type="submit"
+            disabled={trackingBusy || !trackRefInput.trim() || !trackCodeInput.trim()}
+            className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-blue-900 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-50 transition-colors whitespace-nowrap"
+          >
+            <Search className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>{trackingBusy ? t.checkingBtn : t.checkStatusBtn}</span>
+          </button>
+        </form>
 
-          <div className="lg:col-span-7">
-            {trackedTicket ? (
-              <div className="space-y-4">
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div>
-                    <div className="flex items-center gap-2 text-xs text-slate-500">
-                      <span className="font-mono font-semibold text-slate-900 tabular-nums">
-                        {trackedTicket.ref_number}
-                      </span>
-                      <span aria-hidden="true">·</span>
-                      <span className={`font-semibold ${statusTextColor(trackedTicket.status)}`}>
-                        {formatStatusLabel(trackedTicket.status)}
-                      </span>
-                      {trackedTicket.is_sensitive && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-semibold text-red-700">Protected</span>
-                        </>
-                      )}
-                    </div>
-                    <h3 className="mt-1 text-base font-semibold text-slate-900">
-                      {trackedTicket.subcategory} — {trackedTicket.taluka}
-                    </h3>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => onOpenTrace(trackedTicket.trace_id)}
-                    className="text-xs font-medium text-blue-800 hover:underline whitespace-nowrap"
-                  >
-                    View Trace
-                  </button>
-                </div>
+        {trackError && (
+          <div
+            className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-800"
+            role="alert"
+          >
+            {trackError}
+          </div>
+        )}
 
-                <p className="text-sm text-slate-700 leading-relaxed">{trackedTicket.description}</p>
-
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500">
-                  <span>{trackedTicket.department_name}</span>
+        {trackedTicket ? (
+          <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3.5">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="font-mono font-bold text-slate-900 tabular-nums">
+                    {trackedTicket.ref_number}
+                  </span>
                   <span aria-hidden="true">·</span>
-                  <span>Citizen: {trackedTicket.citizen_display_name}</span>
-                  <span aria-hidden="true">·</span>
-                  <span className="tabular-nums">Filed {formatTimestamp(trackedTicket.created_at)}</span>
-                  {trackedTicket.root_incident_id && (
+                  <span className={`font-semibold ${statusTextColor(trackedTicket.status)}`}>
+                    {t.statusMap[trackedTicket.status]}
+                  </span>
+                  {trackedTicket.identity_hidden && (
                     <>
                       <span aria-hidden="true">·</span>
-                      <span className="font-mono text-slate-700 tabular-nums">
-                        Cluster {trackedTicket.root_incident_id}
-                      </span>
+                      <span className="font-medium text-red-700">{t.protectedLabel}</span>
                     </>
                   )}
                 </div>
+                <div className="mt-1 text-sm font-semibold text-slate-900">
+                  {trackedTicket.category_name} — {trackedTicket.subcategory}
+                </div>
+                <div className="mt-0.5 text-xs text-slate-500">
+                  {trackedTicket.department_name} · {trackedTicket.taluka} · {trackedTicket.locality} ·{' '}
+                  <span className="tabular-nums">{formatTimestamp(trackedTicket.updated_at)}</span>
+                </div>
+              </div>
+              <div className="text-xs text-slate-600 tabular-nums">
+                {t.expectedTimelineLabel}: <strong>{trackedTicket.sla_days} {t.daysWord}</strong>
+              </div>
+            </div>
 
-                {trackedTicket.resolution_note && (
-                  <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-700">
-                    <span className="font-semibold text-slate-900">Resolution Note:</span>{' '}
-                    {trackedTicket.resolution_note}
-                  </div>
-                )}
+            <p className="text-xs text-slate-700 leading-relaxed">{trackedTicket.description}</p>
 
-                {trackedTicket.dispute_reason && (
-                  <div className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-900">
-                    <span className="font-semibold">Dispute Logged (reopened):</span>{' '}
-                    {trackedTicket.dispute_reason}
-                  </div>
-                )}
+            {trackedTicket.resolution_note && (
+              <div className="rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-xs text-slate-700">
+                <span className="font-semibold text-slate-900">{t.resolutionNoteLabel}:</span>{' '}
+                {trackedTicket.resolution_note}
+              </div>
+            )}
 
-                {(trackedTicket.status === 'resolved' || trackedTicket.status === 'auto_resolved') && (
-                  <div className="space-y-3 pt-1">
-                    {trackedTicket.citizen_confirmed ? (
-                      <div className="text-xs font-medium text-emerald-700">
-                        You confirmed this resolution is satisfactory.
-                      </div>
-                    ) : (
-                      <div className="flex flex-wrap gap-2">
-                        <button
-                          type="button"
-                          onClick={handleCitizenConfirmResolution}
-                          disabled={trackBusy}
-                          className="rounded-lg bg-emerald-700 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-60 transition-colors whitespace-nowrap"
-                        >
-                          Confirm Resolution
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setDisputeOpen((v) => !v)}
-                          disabled={trackBusy}
-                          className="rounded-lg border border-red-200 bg-white px-4 py-2 text-xs font-semibold text-red-700 hover:bg-red-50 disabled:opacity-60 transition-colors whitespace-nowrap"
-                        >
-                          Dispute & Reopen
-                        </button>
-                      </div>
+            {trackedTicket.dispute_reason && (
+              <div className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
+                <span className="font-semibold">{t.disputeLoggedLabel}:</span>{' '}
+                {trackedTicket.dispute_reason}
+              </div>
+            )}
+
+            {(trackedTicket.status === 'auto_resolved' ||
+              trackedTicket.status === 'resolved' ||
+              trackedTicket.status === 'in_progress' ||
+              trackedTicket.status === 'open') && (
+              <div className="space-y-3 pt-1">
+                <div className="flex flex-wrap gap-2">
+                  {(trackedTicket.status === 'auto_resolved' ||
+                    trackedTicket.status === 'resolved') &&
+                    !trackedTicket.citizen_confirmed && (
+                      <button
+                        type="button"
+                        onClick={handleCitizenConfirm}
+                        disabled={trackActionBusy}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-60 whitespace-nowrap"
+                      >
+                        <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>{t.confirmResolutionBtn}</span>
+                      </button>
                     )}
 
-                    {disputeOpen && (
-                      <form onSubmit={handleCitizenDisputeSubmit} className="space-y-2.5 pt-2">
-                        <label htmlFor="dispute-reason" className="block text-xs font-medium text-slate-700">
-                          Why are you disputing this resolution?
-                        </label>
-                        <textarea
-                          id="dispute-reason"
-                          rows={2}
-                          value={disputeReason}
-                          onChange={(e) => setDisputeReason(e.target.value)}
-                          placeholder="e.g., Streetlight pole #12 is still dark tonight after repair claim."
-                          className="w-full resize-none rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-red-600 focus:outline-none"
-                        />
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="submit"
-                            disabled={trackBusy}
-                            className="rounded-lg bg-red-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-red-800 disabled:opacity-60 transition-colors whitespace-nowrap"
-                          >
-                            {trackBusy ? 'Reopening…' : 'Submit Dispute & Reopen'}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setDisputeOpen(false)}
-                            className="rounded-lg px-3 py-2 text-xs font-medium text-slate-600 hover:bg-slate-100 whitespace-nowrap"
-                          >
-                            Cancel
-                          </button>
-                        </div>
-                      </form>
-                    )}
-                  </div>
-                )}
+                  <button
+                    type="button"
+                    onClick={() => setDisputeOpen((open) => !open)}
+                    disabled={trackActionBusy}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-white px-3.5 py-2 text-xs font-semibold text-red-700 hover:bg-red-50 disabled:opacity-60 whitespace-nowrap"
+                  >
+                    <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{t.disputeReopenBtn}</span>
+                  </button>
+                </div>
 
-                {trackFeedback && (
-                  <p className="text-xs font-medium text-blue-900" role="status">
-                    {trackFeedback}
-                  </p>
+                {disputeOpen && (
+                  <form onSubmit={handleCitizenDispute} className="space-y-2.5">
+                    <label htmlFor="dispute-reason" className="block text-xs font-medium text-slate-700">
+                      {t.disputePrompt}
+                    </label>
+                    <textarea
+                      id="dispute-reason"
+                      rows={2}
+                      value={disputeReason}
+                      onChange={(e) => setDisputeReason(e.target.value)}
+                      placeholder={t.disputePlaceholder}
+                      className="w-full resize-none rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-red-600 focus:outline-none"
+                    />
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="submit"
+                        disabled={trackActionBusy}
+                        className="rounded-lg bg-red-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-red-800 disabled:opacity-60"
+                      >
+                        {trackActionBusy ? t.reopeningBtn : t.submitDisputeBtn}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDisputeOpen(false)}
+                        className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-100"
+                      >
+                        {t.cancelBtn}
+                      </button>
+                    </div>
+                  </form>
                 )}
               </div>
-            ) : (
-              <div className="text-xs text-slate-500 py-8">Select a grievance reference to inspect status.</div>
+            )}
+
+            {trackFeedback && (
+              <p className="text-xs font-medium text-emerald-800" role="status">
+                {trackFeedback}
+              </p>
             )}
           </div>
-        </div>
+        ) : (
+          <p className="text-xs text-slate-500">{t.trackEmptyHint}</p>
+        )}
       </section>
     </div>
   );

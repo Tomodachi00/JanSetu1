@@ -1,7 +1,7 @@
 import { Download, Search } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import type { Department, GrievanceCategory, HistoricalGrievance } from '../core/types';
-import { apiUrl, fetchHistoryPage } from '../utils/api';
+import { apiUrl, downloadProtectedDataset, fetchHistoryPage } from '../utils/api';
 
 interface MasterDataViewProps {
   categories: GrievanceCategory[];
@@ -62,6 +62,16 @@ export function MasterDataView({
   const [historyRows, setHistoryRows] = useState<HistoricalGrievance[]>([]);
   const [historyTotal, setHistoryTotal] = useState(totalHistory);
   const [historyLoading, setHistoryLoading] = useState(false);
+  const [downloadError, setDownloadError] = useState('');
+
+  const handleDownloadHistory = async () => {
+    setDownloadError('');
+    try {
+      await downloadProtectedDataset('history', 'mock_grievance_history.csv');
+    } catch (err) {
+      setDownloadError(err instanceof Error ? err.message : 'Unable to download history CSV.');
+    }
+  };
 
   useEffect(() => {
     if (tab !== 'history') return;
@@ -137,16 +147,21 @@ export function MasterDataView({
             <Download className="h-3.5 w-3.5" aria-hidden="true" />
             <span>Departments CSV</span>
           </a>
-          <a
-            href={apiUrl('/api/datasets/history')}
-            download="mock_grievance_history.csv"
+          <button
+            type="button"
+            onClick={() => void handleDownloadHistory()}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
           >
             <Download className="h-3.5 w-3.5" aria-hidden="true" />
             <span>800 History CSV</span>
-          </a>
+          </button>
         </div>
       </div>
+      {downloadError && (
+        <p className="text-xs text-red-700" role="alert">
+          {downloadError}
+        </p>
+      )}
 
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-1 rounded-lg bg-slate-200/70 p-1" role="tablist">
@@ -247,7 +262,7 @@ export function MasterDataView({
                           Sensitive{c.identity_hidden ? ' · Hide ID' : ''}
                         </span>
                       ) : c.auto_resolve_allowed ? (
-                        <span className="font-medium text-emerald-700">Auto-resolve OK</span>
+                        <span className="font-medium text-emerald-700">Auto-dispatch OK</span>
                       ) : (
                         <span className="text-slate-600">Standard route</span>
                       )}

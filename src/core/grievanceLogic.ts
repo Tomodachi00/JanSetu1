@@ -252,12 +252,17 @@ export function evaluatePolicyGate(params: {
   const reasons: string[] = [];
 
   const sensitiveTextFlag =
-    /bribe|corrupt|harass|abuse|threat|violence|child\s*labor|molest|रिश्वत|लाच|छेड़छाड़|गोपनीय|नाव गुप्त|नाम.*गुप्त/i.test(
+    /bribe|bribing|corrupt|extort|blackmail|commission|cut\s*money|under\s*table|rishwat|rishvat|ghus|ghoos|lach|laach|hafta|vasooli|vasuli|bhrashtachar|pais[ae]\s*(mang|maang|dene|de)|harass|abuse|threat|violence|assault|stalk|molest|child\s*labou?r|domestic\s*violence|dowry|dahej|hunda|chedchad|chhedchhad|chhedkhani|dhamki|marpit|mara\s*mari|balatkar|atyachar|ashleel|badtameezi|pichha|peecha|whistle\s*blow|रिश्वत|घूस|लाच|भ्रष्टाचार|हफ्ता|वसूली|छेड़छाड़|छेडछाड|धमकी|मारहाण|मारपीट|अत्याचार|दहेज|हुंडा|ब्लैकमेल|असुरक्षित|गोपनीय|नाव\s*गुप्त|नाम.*गुप्त|ओळख\s*गुप्त|पहचान\s*गुप्त/i.test(
       rawText,
     );
 
   const is_sensitive = Boolean(category.is_sensitive || sensitiveTextFlag);
-  const identity_hidden = Boolean(category.identity_hidden || /anonymous|identity|नाम.*गुप्त|नाव.*गुप्त|गोपनीय/i.test(rawText));
+  const identity_hidden = Boolean(
+    category.identity_hidden ||
+      /anonymous|identity|hide\s*(my\s*)?name|keep\s*(it\s*)?secret|do\s*not\s*reveal|confidential|gopya|gopniya|gupt|naam\s*gupt|naav\s*gupt|naam\s*chhupa|naav\s*lapva|नाम.*गुप्त|नाव.*गुप्त|ओळख.*गुप्त|पहचान.*गुप्त|गुप्त\s*ठेवा|गोपनीय/i.test(
+        rawText,
+      ),
+  );
   const { maskedId } = maskCitizenIdentity(citizenName, refSeed, identity_hidden);
 
   if (category.is_sensitive) {
@@ -309,7 +314,7 @@ export function evaluatePolicyGate(params: {
 
   if (category.auto_resolve_allowed) {
     reasons.push(
-      `Routine category ${category.category_id} allows automated workflow resolution at confidence ${(confidence * 100).toFixed(0)}%.`,
+      `Routine category ${category.category_id} allows automated work-order dispatch at confidence ${(confidence * 100).toFixed(0)}%.`,
     );
     return {
       allowed_auto_action: true,
@@ -523,14 +528,14 @@ export function transitionTicketStatus(params: {
         return {
           ok: false,
           nextStatus: ticket.status,
-          error: 'Only resolved or auto-resolved tickets can be confirmed by the citizen.',
+          error: 'Only dispatched or resolved tickets can be confirmed by the citizen.',
           summary: 'Invalid confirm transition.',
         };
       }
       return {
         ok: true,
         nextStatus: 'resolved',
-        summary: 'Citizen confirmed satisfactory resolution.',
+        summary: 'Citizen confirmed the work is fixed.',
       };
 
     case 'dispute':
@@ -538,7 +543,7 @@ export function transitionTicketStatus(params: {
         return {
           ok: false,
           nextStatus: ticket.status,
-          error: 'Only resolved or auto-resolved tickets can be disputed.',
+          error: 'Only dispatched or resolved tickets can be disputed.',
           summary: 'Invalid dispute transition.',
         };
       }

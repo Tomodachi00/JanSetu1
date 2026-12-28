@@ -142,9 +142,9 @@ export function OfficerQueue({
             note: 'Zero silent drops',
           },
           {
-            label: 'Auto-Resolved',
+            label: 'Dispatched',
             value: metrics.auto_resolved_count,
-            note: 'Routine eligible only',
+            note: 'Work order sent; pending confirmation',
             accent: 'text-emerald-700',
           },
         ].map((kpi) => (
@@ -170,7 +170,7 @@ export function OfficerQueue({
               { id: 'human_review', label: 'Human Review' },
               { id: 'sla_alerts', label: 'SLA Alerts' },
               { id: 'duplicates', label: 'Duplicates' },
-              { id: 'resolved', label: 'Resolved' },
+              { id: 'resolved', label: 'Dispatched / Resolved' },
             ] as Array<{ id: QueueFilter; label: string }>
           ).map((tab) => (
             <button

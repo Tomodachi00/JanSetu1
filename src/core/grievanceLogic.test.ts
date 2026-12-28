@@ -227,3 +227,38 @@ test('Dispute state machine reopens resolved tickets and blocks AI auto-closing 
   assert.equal(disputed.ok, true);
   assert.equal(disputed.nextStatus, 'disputed');
 });
+
+test('Policy gate catches Romanized Hindi and Marathi sensitive keywords even on routine categories', () => {
+  const lightCat = SEED_CATEGORIES.find((c) => c.category_id === 'CAT-01')!;
+  const cases = [
+    'Clerk ne rishwat maangi aur mera naam gupt rakho',
+    'Talathi office madhe laach magitli',
+    'Bus stand jawal chedchad hot aahe',
+    'Officer dhamki de raha hai',
+    'Dahej ke liye pareshan kar rahe hain',
+  ];
+
+  for (const [idx, rawText] of cases.entries()) {
+    const res = evaluatePolicyGate({
+      category: lightCat,
+      confidence: 0.95,
+      rawText,
+      refSeed: `GRV-2026-120${idx}`,
+    });
+    assert.equal(res.is_sensitive, true, `Expected sensitive=true for: ${rawText}`);
+    assert.equal(res.action, 'human_review_hold', `Expected hold for: ${rawText}`);
+    assert.equal(res.allowed_auto_action, false);
+  }
+});
+
+test('Identity-hidden flag triggers for Romanized confidentiality requests', () => {
+  const lightCat = SEED_CATEGORIES.find((c) => c.category_id === 'CAT-01')!;
+  const res = evaluatePolicyGate({
+    category: lightCat,
+    confidence: 0.92,
+    rawText: 'Streetlight issue report, please keep my naam gupt',
+    refSeed: 'GRV-2026-1299',
+  });
+  assert.equal(res.identity_hidden, true);
+});
+

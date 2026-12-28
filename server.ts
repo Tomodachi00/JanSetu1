@@ -6,6 +6,11 @@ import { z } from 'zod';
 import { transitionTicketStatus } from './src/core/grievanceLogic';
 import type { DraftComplaint, SupportedLanguage } from './src/core/types';
 import {
+  createOfficerSession,
+  revokeOfficerSession,
+  verifyOfficerSession,
+} from './server/auth';
+import {
   generateCitizenAckMessage,
   generateEmbeddingVector,
   isGeminiConfigured,
@@ -15,8 +20,68 @@ import {
 import { GrievanceStore } from './server/store';
 
 const app = express();
+app.set('trust proxy', 1);
 const PORT = Number(process.env.PORT || 3000);
 const store = new GrievanceStore();
+
+interface RateLimitBucket {
+  timestamps: number[];
+}
+
+function createRateLimiter(options: { windowMs: number; max: number; label: string }) {
+  const buckets = new Map<string, RateLimitBucket>();
+
+  return (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    const now = Date.now();
+    const cutoff = now - options.windowMs;
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+
+    // Periodic cleanup to keep memory bounded
+    if (buckets.size > 2000) {
+      for (const [k, b] of buckets.entries()) {
+        b.timestamps = b.timestamps.filter((ts) => ts > cutoff);
+        if (b.timestamps.length === 0) buckets.delete(k);
+      }
+    }
+
+    const bucket = buckets.get(ip) ?? { timestamps: [] };
+    bucket.timestamps = bucket.timestamps.filter((ts) => ts > cutoff);
+
+    if (bucket.timestamps.length >= options.max) {
+      const oldest = bucket.timestamps[0];
+      const retryAfterSec = Math.max(1, Math.ceil((oldest + options.windowMs - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.status(429).json({
+        error: `Too many requests for ${options.label}. Please wait ${retryAfterSec}s and try again.`,
+      });
+      return;
+    }
+
+    bucket.timestamps.push(now);
+    buckets.set(ip, bucket);
+    next();
+  };
+}
+
+const intakeLimiter = createRateLimiter({ windowMs: 60_000, max: 12, label: 'complaint analysis' });
+const transcribeLimiter = createRateLimiter({ windowMs: 60_000, max: 12, label: 'voice transcription' });
+const confirmLimiter = createRateLimiter({ windowMs: 60_000, max: 10, label: 'complaint submission' });
+const trackLimiter = createRateLimiter({ windowMs: 60_000, max: 20, label: 'complaint tracking' });
+const authLimiter = createRateLimiter({ windowMs: 15 * 60_000, max: 10, label: 'officer sign-in' });
+
+function requireOfficerAuth(
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction,
+) {
+  const session = verifyOfficerSession(req.headers.authorization);
+  if (!session) {
+    res.status(401).json({ error: 'Officer sign-in required.' });
+    return;
+  }
+  res.locals.officerEmail = session.email;
+  next();
+}
 
 const CORS_ALLOWED_ORIGINS = new Set(
   (process.env.CORS_ALLOWED_ORIGINS ?? '')
@@ -82,11 +147,11 @@ const ConfirmDraftSchema = z.object({
     raw_text: z.string().min(3),
     transcript: z.string().optional(),
     input_mode: z.enum(['text', 'voice']),
-    category_id: z.string().min(1),
-    category_name: z.string().min(1),
-    subcategory: z.string().min(1),
+    category_id: z.string(),
+    category_name: z.string(),
+    subcategory: z.string(),
     description: z.string().min(3),
-    taluka: z.string().min(1),
+    taluka: z.string(),
     locality: z.string().min(1),
     urgency: z.enum(['low', 'medium', 'high', 'critical']),
     sentiment: z.enum(['calm', 'frustrated', 'urgent', 'distressed']),
@@ -96,13 +161,31 @@ const ConfirmDraftSchema = z.object({
     ai_summary: z.string().min(1),
     citizen_name: z.string().optional(),
     citizen_contact: z.string().optional(),
+    category_unknown: z.boolean().optional(),
+    taluka_unknown: z.boolean().optional(),
   }),
 });
 
 const CitizenActionSchema = z.object({
   action: z.enum(['confirm', 'dispute']),
+  tracking_code: z.string().min(4).max(64),
   reason: z.string().max(1000).optional(),
   citizenName: z.string().max(120).optional(),
+});
+
+const TrackTicketSchema = z.object({
+  ref_number: z.string().min(3).max(64),
+  tracking_code: z.string().min(4).max(64),
+});
+
+const OfficerLoginSchema = z.object({
+  email: z.string().email().max(160),
+  password: z.string().min(1).max(200),
+});
+
+const OfficerSetupSchema = z.object({
+  email: z.string().email().max(160),
+  password: z.string().min(8).max(200),
 });
 
 const OfficerActionSchema = z.object({
@@ -112,21 +195,95 @@ const OfficerActionSchema = z.object({
 });
 
 app.get('/api/health', (_req, res) => {
+  const database = store.getStorageBackend();
   const databaseError = store.getStorageError();
+  const isProdJsonFallback = process.env.NODE_ENV === 'production' && database === 'json_file';
   res.json({
     ok: true,
-    database: store.getStorageBackend(),
+    database,
     ...(databaseError ? { database_error: databaseError } : {}),
+    ...(isProdJsonFallback
+      ? {
+          warning:
+            'Running in production with local JSON storage. Attach PostgreSQL via DATABASE_URL so tickets persist across restarts and redeploys.',
+        }
+      : {}),
     gemini_configured: isGeminiConfigured(),
     historical_records: store.history.length,
+    officer_auth: store.getOfficerAuthStatus(),
   });
 });
 
-app.get('/api/state', (_req, res) => {
+app.get('/api/public/bootstrap', (_req, res) => {
+  res.json(store.getPublicBootstrap());
+});
+
+app.post('/api/auth/setup-officer', authLimiter, async (req, res) => {
+  const parsed = OfficerSetupSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Enter a valid email and a password of at least 8 characters.' });
+    return;
+  }
+  try {
+    const claimed = await store.claimInitialOfficerAuth(parsed.data.email, parsed.data.password);
+    const session = createOfficerSession(claimed.email);
+    res.status(201).json({
+      token: session.token,
+      expires_at: session.expiresAt,
+      email: claimed.email,
+      officer_auth: store.getOfficerAuthStatus(),
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Could not set up officer account.';
+    const status = /already/i.test(message) ? 409 : 400;
+    res.status(status).json({ error: message });
+  }
+});
+
+app.post('/api/auth/login', authLimiter, (req, res) => {
+  const parsed = OfficerLoginSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Enter a valid email and password.' });
+    return;
+  }
+  const authStatus = store.getOfficerAuthStatus();
+  if (authStatus.needs_setup) {
+    res.status(409).json({
+      error: 'No officer account has been configured yet. Complete first-time setup first.',
+      needs_setup: true,
+    });
+    return;
+  }
+  const result = store.verifyOfficerLogin(parsed.data.email, parsed.data.password);
+  if (!result.ok || !result.email) {
+    res.status(401).json({ error: 'Invalid officer email or password.' });
+    return;
+  }
+  const session = createOfficerSession(result.email);
+  res.json({
+    token: session.token,
+    expires_at: session.expiresAt,
+    email: result.email,
+  });
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  revokeOfficerSession(req.headers.authorization);
+  res.json({ ok: true });
+});
+
+app.get('/api/auth/me', requireOfficerAuth, (_req, res) => {
+  res.json({
+    authenticated: true,
+    email: res.locals.officerEmail,
+  });
+});
+
+app.get('/api/state', requireOfficerAuth, (_req, res) => {
   res.json(store.getAppState());
 });
 
-app.get('/api/history', (req, res) => {
+app.get('/api/history', requireOfficerAuth, (req, res) => {
   const search = String(req.query.search ?? '').trim().toLowerCase();
   const category = String(req.query.category ?? '').trim();
   const taluka = String(req.query.taluka ?? '').trim();
@@ -159,7 +316,15 @@ app.get('/api/history', (req, res) => {
 });
 
 app.get('/api/datasets/:name', (req, res) => {
-  const result = store.getCsvContent(req.params.name);
+  const requested = req.params.name;
+  if (requested === 'history' || requested === 'mock_grievance_history.csv') {
+    const session = verifyOfficerSession(req.headers.authorization);
+    if (!session) {
+      res.status(401).json({ error: 'Officer sign-in required to download historical case records.' });
+      return;
+    }
+  }
+  const result = store.getCsvContent(requested);
   if (!result) {
     res.status(404).json({ error: 'Dataset not found.' });
     return;
@@ -169,7 +334,7 @@ app.get('/api/datasets/:name', (req, res) => {
   res.send(result.content);
 });
 
-app.post('/api/intake/draft', async (req, res) => {
+app.post('/api/intake/draft', intakeLimiter, async (req, res) => {
   const parsed = IntakeSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid intake request payload.', details: parsed.error.flatten() });
@@ -211,7 +376,7 @@ app.post('/api/intake/draft', async (req, res) => {
   }
 });
 
-app.post('/api/intake/transcribe', async (req, res) => {
+app.post('/api/intake/transcribe', transcribeLimiter, async (req, res) => {
   const TranscribeSchema = z.object({
     audioBase64: z.string().min(10).max(10_000_000),
     audioMimeType: z.string().min(3).max(120),
@@ -243,7 +408,23 @@ app.post('/api/intake/transcribe', async (req, res) => {
   }
 });
 
-app.post('/api/tickets/confirm', async (req, res) => {
+app.post('/api/tickets/track', trackLimiter, (req, res) => {
+  const parsed = TrackTicketSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Enter both your reference number and private tracking code.' });
+    return;
+  }
+  const view = store.trackCitizenTicket(parsed.data.ref_number, parsed.data.tracking_code);
+  if (!view) {
+    res.status(404).json({
+      error: 'No matching complaint found for that reference number and tracking code.',
+    });
+    return;
+  }
+  res.json({ ticket: view });
+});
+
+app.post('/api/tickets/confirm', confirmLimiter, async (req, res) => {
   const parsed = ConfirmDraftSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid draft payload.', details: parsed.error.flatten() });
@@ -266,18 +447,17 @@ app.post('/api/tickets/confirm', async (req, res) => {
       : 'gemini-3.5-flash-lite'
     : 'deterministic-policy';
 
-  const { ticket, trace, ackMessage } = await store.insertTicketFromDraft(draft, {
+  const { ticket, trace, ackMessage, trackingCode } = await store.insertTicketFromDraft(draft, {
     embedding,
     modelName: intakeModel,
     deferLangfuseSync: true,
   });
 
-  // Return immediately with instant localized acknowledgment while Langfuse & optional AI ack finish in background
+  // Return ONLY the citizen's own sanitized receipt view and private tracking code (never full app state)
   res.status(201).json({
-    ticket,
-    trace,
+    ticket: store.toCitizenTicketView(ticket),
+    tracking_code: trackingCode,
     ack_message: ackMessage,
-    state: store.getAppState(),
   });
 
   const bgTasks: Array<Promise<unknown>> = [
@@ -311,7 +491,7 @@ app.post('/api/tickets/confirm', async (req, res) => {
   void Promise.allSettled(bgTasks);
 });
 
-app.get('/api/tickets/:ref', (req, res) => {
+app.get('/api/tickets/:ref', requireOfficerAuth, (req, res) => {
   const ticket = store.getTicket(req.params.ref);
   if (!ticket) {
     res.status(404).json({ error: `No grievance found with reference ${req.params.ref}.` });
@@ -319,22 +499,24 @@ app.get('/api/tickets/:ref', (req, res) => {
   }
   const state = store.getAppState();
   res.json({
-    ticket,
+    ticket: store.sanitizeTicketForOfficer(ticket),
     trace: state.traces.find((t) => t.trace_id === ticket.trace_id) ?? null,
     audits: state.audit_logs.filter((a) => a.ticket_ref === ticket.ref_number),
     notifications: state.notifications.filter((n) => n.ticket_ref === ticket.ref_number),
   });
 });
 
-app.post('/api/tickets/:ref/citizen-action', async (req, res) => {
+app.post('/api/tickets/:ref/citizen-action', trackLimiter, async (req, res) => {
   const parsed = CitizenActionSchema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid citizen action payload.' });
+    res.status(400).json({ error: 'Invalid citizen action payload. Include your private tracking code.' });
     return;
   }
-  const ticket = store.getTicket(req.params.ref);
+  const ticket = store.verifyCitizenOwnership(req.params.ref, parsed.data.tracking_code);
   if (!ticket) {
-    res.status(404).json({ error: `Ticket ${req.params.ref} not found.` });
+    res.status(403).json({
+      error: 'Invalid reference number or private tracking code.',
+    });
     return;
   }
 
@@ -364,7 +546,7 @@ app.post('/api/tickets/:ref/citizen-action', async (req, res) => {
       isConfirm: parsed.data.action === 'confirm',
     });
     await store.flushPendingSaves();
-    res.json({ ticket: updated, state: store.getAppState() });
+    res.json({ ticket: store.toCitizenTicketView(updated) });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Failed to persist citizen action.';
     console.error('[POST /api/tickets/:ref/citizen-action]', message);
@@ -372,7 +554,7 @@ app.post('/api/tickets/:ref/citizen-action', async (req, res) => {
   }
 });
 
-app.post('/api/tickets/:ref/officer-action', async (req, res) => {
+app.post('/api/tickets/:ref/officer-action', requireOfficerAuth, async (req, res) => {
   const parsed = OfficerActionSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid officer action payload.' });
@@ -400,13 +582,13 @@ app.post('/api/tickets/:ref/officer-action', async (req, res) => {
     const updated = store.recordOfficerOrCitizenAction({
       refNumber: ticket.ref_number,
       actor: 'HUMAN_OFFICER',
-      actorName: parsed.data.officerName || ticket.assigned_officer,
+      actorName: parsed.data.officerName || res.locals.officerEmail || ticket.assigned_officer,
       nextStatus: transition.nextStatus,
       summary: transition.summary,
       note: parsed.data.note,
     });
     await store.flushPendingSaves();
-    res.json({ ticket: updated, state: store.getAppState() });
+    res.json({ ticket: store.sanitizeTicketForOfficer(updated), state: store.getAppState() });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Failed to persist officer action.';
     console.error('[POST /api/tickets/:ref/officer-action]', message);
@@ -414,7 +596,7 @@ app.post('/api/tickets/:ref/officer-action', async (req, res) => {
   }
 });
 
-app.post('/api/traces/:traceId/sync-langfuse', async (req, res) => {
+app.post('/api/traces/:traceId/sync-langfuse', requireOfficerAuth, async (req, res) => {
   try {
     const trace = await store.syncTraceToLangfuse(req.params.traceId);
     res.json({ trace, state: store.getAppState() });
@@ -425,7 +607,7 @@ app.post('/api/traces/:traceId/sync-langfuse', async (req, res) => {
   }
 });
 
-app.post('/api/reset-demo', async (_req, res) => {
+app.post('/api/reset-demo', requireOfficerAuth, async (_req, res) => {
   try {
     res.json(await store.resetDemoState());
   } catch (err) {

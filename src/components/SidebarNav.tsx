@@ -3,55 +3,76 @@ import {
   Database,
   GitMerge,
   Inbox,
+  Lock,
+  LogOut,
   MessageSquarePlus,
   RotateCcw,
   ShieldCheck,
   X,
 } from 'lucide-react';
-import type { OverviewMetrics } from '../core/types';
+import { UI_STRINGS } from '../core/i18n';
+import type { OverviewMetrics, SupportedLanguage } from '../core/types';
 
 export type WorkspaceTab = 'citizen' | 'officer' | 'incidents' | 'traces' | 'data';
 
 interface SidebarNavProps {
   activeTab: WorkspaceTab;
   onSelectTab: (tab: WorkspaceTab) => void;
-  metrics: OverviewMetrics;
+  lang: SupportedLanguage;
+  metrics: OverviewMetrics | null;
+  talukaCount: number;
+  departmentCount: number;
+  isOfficerAuthenticated: boolean;
+  officerEmail?: string | null;
   mobileOpen: boolean;
   onCloseMobile: () => void;
   onResetDemo: () => void;
+  onLogout: () => void;
   resetting: boolean;
 }
 
 export function SidebarNav({
   activeTab,
   onSelectTab,
+  lang,
   metrics,
+  talukaCount,
+  departmentCount,
+  isOfficerAuthenticated,
+  officerEmail,
   mobileOpen,
   onCloseMobile,
   onResetDemo,
+  onLogout,
   resetting,
 }: SidebarNavProps) {
+  const t = UI_STRINGS[lang];
   const items: Array<{
     id: WorkspaceTab;
     label: string;
     icon: typeof MessageSquarePlus;
     count?: number;
+    protected?: boolean;
   }> = [
-    { id: 'citizen', label: 'Citizen Portal', icon: MessageSquarePlus },
+    { id: 'citizen', label: t.navCitizen, icon: MessageSquarePlus },
     {
       id: 'officer',
-      label: 'Officer Queue',
+      label: t.navOfficer,
       icon: Inbox,
-      count: metrics.human_review_count + metrics.open_count + metrics.disputed_count,
+      protected: true,
+      count: metrics
+        ? metrics.human_review_count + metrics.open_count + metrics.disputed_count
+        : undefined,
     },
     {
       id: 'incidents',
-      label: 'Incidents & SLA',
+      label: t.navIncidents,
       icon: GitMerge,
-      count: metrics.duplicate_group_count,
+      protected: true,
+      count: metrics ? metrics.duplicate_group_count : undefined,
     },
-    { id: 'traces', label: 'Traces & Audit', icon: Activity },
-    { id: 'data', label: 'Master Data', icon: Database },
+    { id: 'traces', label: t.navTraces, icon: Activity, protected: true },
+    { id: 'data', label: t.navData, icon: Database, protected: true },
   ];
 
   const handleNav = (id: WorkspaceTab) => {
@@ -117,7 +138,7 @@ export function SidebarNav({
                   />
                   <span className="truncate">{item.label}</span>
                 </span>
-                {typeof item.count === 'number' && (
+                {typeof item.count === 'number' ? (
                   <span
                     className={`text-xs font-mono tabular-nums ${
                       active ? 'text-blue-900 font-semibold' : 'text-slate-400'
@@ -125,7 +146,9 @@ export function SidebarNav({
                   >
                     {item.count}
                   </span>
-                )}
+                ) : item.protected && !isOfficerAuthenticated ? (
+                  <Lock className="h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
+                ) : null}
               </button>
             );
           })}
@@ -133,24 +156,38 @@ export function SidebarNav({
 
         <div className="border-t border-slate-200 p-4 space-y-3">
           <div className="space-y-1 text-xs text-slate-500">
-            <div className="font-medium text-slate-700">District Coverage</div>
+            <div className="font-medium text-slate-700">{t.brandSub}</div>
             <div className="tabular-nums">
-              {metrics.total_talukas} Talukas · {metrics.total_departments} Depts
+              {talukaCount} Talukas · {departmentCount} Depts
             </div>
-            <div className="tabular-nums">
-              {metrics.total_historical_cases} RAG archive cases
-            </div>
+            {isOfficerAuthenticated && officerEmail && (
+              <div className="truncate text-[11px] text-slate-500 pt-1">
+                {officerEmail}
+              </div>
+            )}
           </div>
 
-          <button
-            type="button"
-            onClick={onResetDemo}
-            disabled={resetting}
-            className="flex w-full items-center justify-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:text-slate-900 disabled:opacity-60 transition-colors whitespace-nowrap"
-          >
-            <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>{resetting ? 'Resetting…' : 'Reset Demo Data'}</span>
-          </button>
+          {isOfficerAuthenticated && (
+            <div className="space-y-2">
+              <button
+                type="button"
+                onClick={onResetDemo}
+                disabled={resetting}
+                className="flex w-full items-center justify-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:text-slate-900 disabled:opacity-60 transition-colors whitespace-nowrap"
+              >
+                <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{resetting ? 'Resetting…' : 'Reset Demo Data'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={onLogout}
+                className="flex w-full items-center justify-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50 hover:text-slate-900 transition-colors whitespace-nowrap"
+              >
+                <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{t.logoutBtn}</span>
+              </button>
+            </div>
+          )}
         </div>
       </aside>
     </>

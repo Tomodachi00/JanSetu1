@@ -1,8 +1,10 @@
 import type {
   AppStatePayload,
+  CitizenTicketView,
   DraftComplaint,
   HistoricalGrievance,
   PipelineTrace,
+  PublicBootstrapPayload,
   SupportedLanguage,
   Ticket,
 } from '../core/types';
@@ -12,6 +14,25 @@ export const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').trim().rep
 export function apiUrl(path: string): string {
   const normalized = path.startsWith('/') ? path : `/${path}`;
   return API_BASE_URL ? `${API_BASE_URL}${normalized}` : normalized;
+}
+
+// Keep the officer session token strictly in JS memory (never localStorage/sessionStorage).
+let officerToken: string | null = null;
+
+export function setOfficerToken(token: string | null): void {
+  officerToken = token;
+}
+
+export function getOfficerToken(): string | null {
+  return officerToken;
+}
+
+function authHeaders(extra?: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = { ...(extra ?? {}) };
+  if (officerToken) {
+    headers.Authorization = `Bearer ${officerToken}`;
+  }
+  return headers;
 }
 
 export class ApiError extends Error {
@@ -36,8 +57,65 @@ async function handleJson<T>(res: Response): Promise<T> {
   return data as T;
 }
 
+export async function fetchPublicBootstrap(
+  signal?: AbortSignal,
+): Promise<PublicBootstrapPayload> {
+  const res = await fetch(apiUrl('/api/public/bootstrap'), { signal });
+  return handleJson<PublicBootstrapPayload>(res);
+}
+
+export async function setupOfficerAccount(payload: {
+  email: string;
+  password: string;
+}): Promise<{
+  token: string;
+  expires_at: string;
+  email: string;
+  officer_auth: { needs_setup: boolean; env_configured: boolean };
+}> {
+  const res = await fetch(apiUrl('/api/auth/setup-officer'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return handleJson(res);
+}
+
+export async function loginOfficer(payload: {
+  email: string;
+  password: string;
+}): Promise<{ token: string; expires_at: string; email: string }> {
+  const res = await fetch(apiUrl('/api/auth/login'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return handleJson(res);
+}
+
+export async function logoutOfficer(): Promise<void> {
+  await fetch(apiUrl('/api/auth/logout'), {
+    method: 'POST',
+    headers: authHeaders(),
+  }).catch(() => undefined);
+  setOfficerToken(null);
+}
+
+export async function fetchCurrentOfficer(): Promise<{
+  authenticated: boolean;
+  email: string;
+}> {
+  const res = await fetch(apiUrl('/api/auth/me'), {
+    headers: authHeaders(),
+  });
+  return handleJson(res);
+}
+
 export async function fetchAppState(signal?: AbortSignal): Promise<AppStatePayload> {
-  const res = await fetch(apiUrl('/api/state'), { signal });
+  const res = await fetch(apiUrl('/api/state'), {
+    signal,
+    headers: authHeaders(),
+  });
   return handleJson<AppStatePayload>(res);
 }
 
@@ -71,10 +149,9 @@ export async function transcribeVoiceNote(payload: {
 }
 
 export async function confirmGrievanceDraft(draft: DraftComplaint): Promise<{
-  ticket: Ticket;
-  trace: PipelineTrace;
+  ticket: CitizenTicketView;
+  tracking_code: string;
   ack_message?: string;
-  state: AppStatePayload;
 }> {
   const res = await fetch(apiUrl('/api/tickets/confirm'), {
     method: 'POST',
@@ -84,12 +161,28 @@ export async function confirmGrievanceDraft(draft: DraftComplaint): Promise<{
   return handleJson(res);
 }
 
+export async function trackCitizenTicket(payload: {
+  refNumber: string;
+  trackingCode: string;
+}): Promise<{ ticket: CitizenTicketView }> {
+  const res = await fetch(apiUrl('/api/tickets/track'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      ref_number: payload.refNumber.trim(),
+      tracking_code: payload.trackingCode.trim(),
+    }),
+  });
+  return handleJson(res);
+}
+
 export async function submitCitizenAction(params: {
   refNumber: string;
+  trackingCode: string;
   action: 'confirm' | 'dispute';
   reason?: string;
   citizenName?: string;
-}): Promise<{ ticket: Ticket; state: AppStatePayload }> {
+}): Promise<{ ticket: CitizenTicketView }> {
   const res = await fetch(
     apiUrl(`/api/tickets/${encodeURIComponent(params.refNumber)}/citizen-action`),
     {
@@ -97,6 +190,7 @@ export async function submitCitizenAction(params: {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         action: params.action,
+        tracking_code: params.trackingCode.trim(),
         reason: params.reason,
         citizenName: params.citizenName,
       }),
@@ -115,7 +209,7 @@ export async function submitOfficerAction(params: {
     apiUrl(`/api/tickets/${encodeURIComponent(params.refNumber)}/officer-action`),
     {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         action: params.action,
         note: params.note,
@@ -139,12 +233,43 @@ export async function fetchHistoryPage(params: {
   if (params.taluka) qs.set('taluka', params.taluka);
   if (params.limit) qs.set('limit', String(params.limit));
   if (params.offset) qs.set('offset', String(params.offset));
-  const res = await fetch(apiUrl(`/api/history?${qs.toString()}`));
+  const res = await fetch(apiUrl(`/api/history?${qs.toString()}`), {
+    headers: authHeaders(),
+  });
   return handleJson(res);
 }
 
+export async function downloadProtectedDataset(
+  name: 'history',
+  filename: string,
+): Promise<void> {
+  const res = await fetch(apiUrl(`/api/datasets/${encodeURIComponent(name)}`), {
+    headers: authHeaders(),
+  });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    const msg =
+      typeof data?.error === 'string'
+        ? data.error
+        : `Download failed with status ${res.status}`;
+    throw new ApiError(msg, res.status);
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 export async function resetDemoState(): Promise<AppStatePayload> {
-  const res = await fetch(apiUrl('/api/reset-demo'), { method: 'POST' });
+  const res = await fetch(apiUrl('/api/reset-demo'), {
+    method: 'POST',
+    headers: authHeaders(),
+  });
   return handleJson(res);
 }
 
@@ -154,6 +279,7 @@ export async function syncTraceToLangfuse(traceId: string): Promise<{
 }> {
   const res = await fetch(apiUrl(`/api/traces/${encodeURIComponent(traceId)}/sync-langfuse`), {
     method: 'POST',
+    headers: authHeaders(),
   });
   return handleJson(res);
 }

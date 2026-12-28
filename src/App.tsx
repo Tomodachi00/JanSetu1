@@ -8,24 +8,37 @@ import { useCallback, useEffect, useState } from 'react';
 import { CitizenPortal } from './components/CitizenPortal';
 import { IncidentGroupsView } from './components/IncidentGroupsView';
 import { MasterDataView } from './components/MasterDataView';
+import { OfficerLoginPanel } from './components/OfficerLoginPanel';
 import { OfficerQueue } from './components/OfficerQueue';
 import { SidebarNav, type WorkspaceTab } from './components/SidebarNav';
 import { TracesAuditView } from './components/TracesAuditView';
-import type { AppStatePayload, PipelineTrace, Ticket } from './core/types';
-import { ApiError, fetchAppState, resetDemoState } from './utils/api';
+import { UI_STRINGS } from './core/i18n';
+import type {
+  AppStatePayload,
+  PublicBootstrapPayload,
+  SupportedLanguage,
+} from './core/types';
+import {
+  ApiError,
+  fetchAppState,
+  fetchPublicBootstrap,
+  getOfficerToken,
+  logoutOfficer,
+  resetDemoState,
+  setOfficerToken,
+} from './utils/api';
 
-const TAB_TITLES: Record<WorkspaceTab, string> = {
-  citizen: 'Citizen Portal',
-  officer: 'Officer Queue',
-  incidents: 'Incidents & SLA Radar',
-  traces: 'Traces & Audit Log',
-  data: 'Master Data',
-};
+const PROTECTED_TABS = new Set<WorkspaceTab>(['officer', 'incidents', 'traces', 'data']);
 
 export default function App() {
+  const [bootstrap, setBootstrap] = useState<PublicBootstrapPayload | null>(null);
   const [appState, setAppState] = useState<AppStatePayload | null>(null);
+  const [officerEmail, setOfficerEmail] = useState<string | null>(null);
+  const [lang, setLang] = useState<SupportedLanguage>('en');
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
+  const [officerLoadError, setOfficerLoadError] = useState('');
+  const [officerLoading, setOfficerLoading] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('citizen');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -33,7 +46,7 @@ export default function App() {
   const [selectedQueueRef, setSelectedQueueRef] = useState<string | undefined>(undefined);
   const [selectedTraceId, setSelectedTraceId] = useState<string | undefined>(undefined);
 
-  const loadState = useCallback(async (opts?: { retryColdStart?: boolean }) => {
+  const loadBootstrap = useCallback(async (opts?: { retryColdStart?: boolean }) => {
     const maxAttempts = opts?.retryColdStart ? 6 : 1;
     setLoadError('');
 
@@ -41,9 +54,9 @@ export default function App() {
       const controller = new AbortController();
       const timeoutId = window.setTimeout(() => controller.abort(), 15_000);
       try {
-        const data = await fetchAppState(controller.signal);
+        const data = await fetchPublicBootstrap(controller.signal);
         window.clearTimeout(timeoutId);
-        setAppState(data);
+        setBootstrap(data);
         setLoading(false);
         return;
       } catch (err) {
@@ -67,9 +80,31 @@ export default function App() {
     }
   }, []);
 
+  const loadOfficerState = useCallback(async () => {
+    if (!getOfficerToken()) return;
+    setOfficerLoading(true);
+    setOfficerLoadError('');
+    try {
+      const data = await fetchAppState();
+      setAppState(data);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        setOfficerToken(null);
+        setOfficerEmail(null);
+        setAppState(null);
+      } else {
+        setOfficerLoadError(
+          err instanceof Error ? err.message : 'Unable to load officer queue.',
+        );
+      }
+    } finally {
+      setOfficerLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
-    void loadState({ retryColdStart: true });
-  }, [loadState]);
+    void loadBootstrap({ retryColdStart: true });
+  }, [loadBootstrap]);
 
   useEffect(() => {
     if (!loading) {
@@ -83,13 +118,38 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [loading]);
 
-  const handleStateUpdated = useCallback(
-    (_ticket: Ticket, trace?: PipelineTrace) => {
-      if (trace) setSelectedTraceId(trace.trace_id);
-      void loadState();
+  const handleAuthenticated = useCallback(
+    (payload: {
+      token: string;
+      email: string;
+      officerAuth?: { needs_setup: boolean; env_configured: boolean };
+    }) => {
+      setOfficerToken(payload.token);
+      setOfficerEmail(payload.email);
+      if (payload.officerAuth) {
+        setBootstrap((prev) =>
+          prev ? { ...prev, officer_auth: payload.officerAuth! } : prev,
+        );
+      }
+      void loadOfficerState();
     },
-    [loadState],
+    [loadOfficerState],
   );
+
+  const handleLogout = async () => {
+    await logoutOfficer();
+    setOfficerEmail(null);
+    setAppState(null);
+    setSelectedQueueRef(undefined);
+    setSelectedTraceId(undefined);
+    setActiveTab('citizen');
+  };
+
+  const handleTicketSubmitted = useCallback(() => {
+    if (getOfficerToken()) {
+      void loadOfficerState();
+    }
+  }, [loadOfficerState]);
 
   const handleOpenTrace = (traceId: string) => {
     setSelectedTraceId(traceId);
@@ -103,16 +163,36 @@ export default function App() {
 
   const handleResetDemo = async () => {
     setResetting(true);
+    setOfficerLoadError('');
     try {
       const next = await resetDemoState();
       setAppState(next);
       setSelectedQueueRef(undefined);
       setSelectedTraceId(undefined);
     } catch (err) {
-      setLoadError(err instanceof Error ? err.message : 'Failed to reset demo state.');
+      if (err instanceof ApiError && err.status === 401) {
+        setOfficerToken(null);
+        setOfficerEmail(null);
+        setAppState(null);
+      } else {
+        setOfficerLoadError(
+          err instanceof Error ? err.message : 'Failed to reset demo state.',
+        );
+      }
     } finally {
       setResetting(false);
     }
+  };
+
+  const t = UI_STRINGS[lang];
+  const isOfficerAuthenticated = Boolean(officerEmail && getOfficerToken());
+
+  const tabTitles: Record<WorkspaceTab, string> = {
+    citizen: t.navCitizen,
+    officer: t.navOfficer,
+    incidents: t.navIncidents,
+    traces: t.navTraces,
+    data: t.navData,
   };
 
   if (loading) {
@@ -133,7 +213,7 @@ export default function App() {
                 JanSetu
               </h1>
               <p className="mt-0.5 text-xs text-slate-500">
-                Autonomous Grievance Redressal Ecosystem
+                Public Grievance Redressal Portal
               </p>
             </div>
           </div>
@@ -155,7 +235,7 @@ export default function App() {
 
           <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-slate-600">
             <strong className="font-semibold text-slate-900">
-              {elapsedSec >= 4 ? 'Waking up backend server…' : 'Loading JanSetu workspace…'}
+              {elapsedSec >= 4 ? 'Waking up backend server…' : 'Loading JanSetu…'}
             </strong>
             <span className="text-slate-500 tabular-nums">
               {elapsedSec >= 4
@@ -168,7 +248,7 @@ export default function App() {
     );
   }
 
-  if (loadError || !appState) {
+  if (loadError || !bootstrap) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-[#F6F7F9] px-6">
         <div className="max-w-md rounded-xl border border-slate-200 bg-white p-6 space-y-3 text-center">
@@ -178,7 +258,7 @@ export default function App() {
             type="button"
             onClick={() => {
               setLoading(true);
-              void loadState({ retryColdStart: true });
+              void loadBootstrap({ retryColdStart: true });
             }}
             className="rounded-lg bg-blue-900 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800"
           >
@@ -189,15 +269,23 @@ export default function App() {
     );
   }
 
+  const needsOfficerAuth = PROTECTED_TABS.has(activeTab) && !isOfficerAuthenticated;
+
   return (
     <div className="flex min-h-screen bg-[#F6F7F9] text-slate-900">
       <SidebarNav
         activeTab={activeTab}
         onSelectTab={setActiveTab}
-        metrics={appState.metrics}
+        lang={lang}
+        metrics={appState?.metrics ?? null}
+        talukaCount={bootstrap.talukas.length}
+        departmentCount={bootstrap.departments.length}
+        isOfficerAuthenticated={isOfficerAuthenticated}
+        officerEmail={officerEmail}
         mobileOpen={mobileNavOpen}
         onCloseMobile={() => setMobileNavOpen(false)}
         onResetDemo={handleResetDemo}
+        onLogout={() => void handleLogout()}
         resetting={resetting}
       />
 
@@ -216,7 +304,7 @@ export default function App() {
               <span className="hidden text-slate-400 sm:inline whitespace-nowrap">JanSetu</span>
               <span className="hidden text-slate-300 sm:inline" aria-hidden="true">/</span>
               <span className="font-semibold text-slate-900 truncate whitespace-nowrap">
-                {TAB_TITLES[activeTab]}
+                {tabTitles[activeTab]}
               </span>
             </div>
           </div>
@@ -228,7 +316,7 @@ export default function App() {
                 onClick={() => setActiveTab('officer')}
                 className="rounded-lg bg-blue-900 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 transition-colors whitespace-nowrap"
               >
-                Open Officer Queue
+                {isOfficerAuthenticated ? t.navOfficer : t.officerPortalBtn}
               </button>
             ) : (
               <button
@@ -236,66 +324,94 @@ export default function App() {
                 onClick={() => setActiveTab('citizen')}
                 className="rounded-lg bg-blue-900 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 transition-colors whitespace-nowrap"
               >
-                File Grievance
+                {t.fileComplaintBtn}
               </button>
             )}
           </div>
         </header>
 
-        <main className="mx-auto w-full max-w-[1280px] flex-1 px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
+        <main className="mx-auto w-full max-w-[1280px] flex-1 px-4 py-5 sm:px-6 lg:px-8 lg:py-7">
           {activeTab === 'citizen' && (
             <CitizenPortal
-              categories={appState.categories}
-              talukas={appState.talukas}
-              tickets={appState.tickets}
-              demoScenarios={appState.demo_scenarios}
-              onStateUpdated={handleStateUpdated}
-              onRefreshState={loadState}
-              onOpenTrace={handleOpenTrace}
-              onOpenTicketInQueue={handleOpenTicketInQueue}
+              lang={lang}
+              onChangeLang={setLang}
+              categories={bootstrap.categories}
+              talukas={bootstrap.talukas}
+              demoScenarios={bootstrap.demo_scenarios}
+              onTicketSubmitted={handleTicketSubmitted}
             />
           )}
 
-          {activeTab === 'officer' && (
-            <OfficerQueue
-              tickets={appState.tickets}
-              incidentGroups={appState.incident_groups}
-              auditLogs={appState.audit_logs}
-              metrics={appState.metrics}
-              initialSelectedRef={selectedQueueRef}
-              onRefreshState={loadState}
-              onOpenTrace={handleOpenTrace}
+          {needsOfficerAuth && (
+            <OfficerLoginPanel
+              needsSetup={bootstrap.officer_auth.needs_setup}
+              envConfigured={bootstrap.officer_auth.env_configured}
+              onAuthenticated={handleAuthenticated}
+              onBackToCitizen={() => setActiveTab('citizen')}
             />
           )}
 
-          {activeTab === 'incidents' && (
-            <IncidentGroupsView
-              incidentGroups={appState.incident_groups}
-              tickets={appState.tickets}
-              onOpenTicket={handleOpenTicketInQueue}
-            />
-          )}
+          {!needsOfficerAuth && PROTECTED_TABS.has(activeTab) && (
+            <>
+              {officerLoadError && (
+                <div
+                  className="mb-4 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-800"
+                  role="alert"
+                >
+                  {officerLoadError}
+                </div>
+              )}
 
-          {activeTab === 'traces' && (
-            <TracesAuditView
-              traces={appState.traces}
-              auditLogs={appState.audit_logs}
-              webhooks={appState.webhooks}
-              notifications={appState.notifications}
-              langfuseConfigured={appState.langfuse_configured}
-              langfuseConfigIssue={appState.langfuse_config_issue}
-              initialTraceId={selectedTraceId}
-              onRefreshState={loadState}
-            />
-          )}
+              {officerLoading && !appState ? (
+                <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-600">
+                  Loading officer workspace…
+                </div>
+              ) : appState ? (
+                <>
+                  {activeTab === 'officer' && (
+                    <OfficerQueue
+                      tickets={appState.tickets}
+                      incidentGroups={appState.incident_groups}
+                      auditLogs={appState.audit_logs}
+                      metrics={appState.metrics}
+                      initialSelectedRef={selectedQueueRef}
+                      onRefreshState={loadOfficerState}
+                      onOpenTrace={handleOpenTrace}
+                    />
+                  )}
 
-          {activeTab === 'data' && (
-            <MasterDataView
-              categories={appState.categories}
-              departments={appState.departments}
-              talukas={appState.talukas}
-              totalHistory={appState.metrics.total_historical_cases}
-            />
+                  {activeTab === 'incidents' && (
+                    <IncidentGroupsView
+                      incidentGroups={appState.incident_groups}
+                      tickets={appState.tickets}
+                      onOpenTicket={handleOpenTicketInQueue}
+                    />
+                  )}
+
+                  {activeTab === 'traces' && (
+                    <TracesAuditView
+                      traces={appState.traces}
+                      auditLogs={appState.audit_logs}
+                      webhooks={appState.webhooks}
+                      notifications={appState.notifications}
+                      langfuseConfigured={appState.langfuse_configured}
+                      langfuseConfigIssue={appState.langfuse_config_issue}
+                      initialTraceId={selectedTraceId}
+                      onRefreshState={loadOfficerState}
+                    />
+                  )}
+
+                  {activeTab === 'data' && (
+                    <MasterDataView
+                      categories={appState.categories}
+                      departments={appState.departments}
+                      talukas={appState.talukas}
+                      totalHistory={appState.metrics.total_historical_cases}
+                    />
+                  )}
+                </>
+              ) : null}
+            </>
           )}
         </main>
       </div>

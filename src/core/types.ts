@@ -76,6 +76,8 @@ export interface DraftComplaint {
   ai_summary: string;
   citizen_name?: string;
   citizen_contact?: string;
+  category_unknown?: boolean;
+  taluka_unknown?: boolean;
 }
 
 export interface RagEvidence {
@@ -165,6 +167,8 @@ export interface Ticket {
   dispute_count: number;
   citizen_confirmed?: boolean;
   embedding?: number[];
+  /** SHA-256 hash of citizen's private tracking code. Stripped before API responses. */
+  citizen_access_hash?: string;
 }
 
 export interface AuditLogEntry {
@@ -273,4 +277,48 @@ export interface AppStatePayload {
   langfuse_configured: boolean;
   langfuse_config_issue?: string;
   gemini_configured: boolean;
+}
+
+export interface CitizenTicketView {
+  ref_number: string;
+  created_at: string;
+  updated_at: string;
+  status: TicketStatus;
+  language: SupportedLanguage;
+  description: string;
+  category_name: string;
+  subcategory: string;
+  department_name: string;
+  taluka: string;
+  locality: string;
+  citizen_display_name: string;
+  is_sensitive: boolean;
+  identity_hidden: boolean;
+  sla_days: number;
+  resolution_note?: string;
+  dispute_reason?: string;
+  citizen_confirmed?: boolean;
+}
+
+export interface PublicDepartmentInfo {
+  department_id: string;
+  department_name: string;
+  talukas_covered: string[];
+}
+
+export interface PublicBootstrapPayload {
+  categories: Array<
+    Pick<
+      GrievanceCategory,
+      'category_id' | 'category_name' | 'subcategory' | 'is_sensitive' | 'identity_hidden' | 'sla_days'
+    >
+  >;
+  departments: PublicDepartmentInfo[];
+  talukas: string[];
+  demo_scenarios: DemoScenario[];
+  gemini_configured: boolean;
+  officer_auth: {
+    needs_setup: boolean;
+    env_configured: boolean;
+  };
 }

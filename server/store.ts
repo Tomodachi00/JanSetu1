@@ -21,6 +21,7 @@ import {
 import type {
   AppStatePayload,
   AuditLogEntry,
+  CitizenTicketView,
   Department,
   DraftComplaint,
   GrievanceCategory,
@@ -29,10 +30,20 @@ import type {
   NotificationEvent,
   OverviewMetrics,
   PipelineTrace,
+  PublicBootstrapPayload,
   Ticket,
   TraceSpan,
   WebhookEvent,
 } from '../src/core/types';
+import {
+  generateTrackingCode,
+  hashPassword,
+  hashTrackingCode,
+  sha256Hex,
+  timingSafeEqualHex,
+  verifyPassword,
+  verifyTrackingCode,
+} from './auth';
 import { isGeminiConfigured } from './gemini';
 import { PostgresDatabase, type DatabaseState } from './postgres';
 
@@ -64,6 +75,100 @@ export class GrievanceStore {
       traces: [],
       webhooks: [],
       notifications: [],
+      officer_auth: null,
+    };
+  }
+
+  public getOfficerAuthStatus(): { needs_setup: boolean; env_configured: boolean } {
+    const envPassword = (process.env.OFFICER_ADMIN_PASSWORD ?? '').trim();
+    if (envPassword.length > 0) {
+      return { needs_setup: false, env_configured: true };
+    }
+    if (this.db.officer_auth?.password_hash) {
+      return { needs_setup: false, env_configured: false };
+    }
+    return { needs_setup: true, env_configured: false };
+  }
+
+  public async claimInitialOfficerAuth(
+    email: string,
+    password: string,
+  ): Promise<{ email: string }> {
+    const status = this.getOfficerAuthStatus();
+    if (status.env_configured) {
+      throw new Error('Officer login is already configured via server environment variables.');
+    }
+    if (!status.needs_setup) {
+      throw new Error('Officer account has already been set up. Please sign in.');
+    }
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      throw new Error('Please enter a valid officer email address.');
+    }
+    if (password.length < 8) {
+      throw new Error('Password must be at least 8 characters long.');
+    }
+    this.db.officer_auth = {
+      email: cleanEmail,
+      password_hash: hashPassword(password),
+      created_at: new Date().toISOString(),
+    };
+    await this.persist({ delta: { includeOfficerAuth: true } });
+    return { email: cleanEmail };
+  }
+
+  public verifyOfficerLogin(email: string, password: string): { ok: boolean; email?: string } {
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail || !password) return { ok: false };
+
+    const envPassword = (process.env.OFFICER_ADMIN_PASSWORD ?? '').trim();
+    if (envPassword.length > 0) {
+      const expectedEmail = (process.env.OFFICER_ADMIN_EMAIL ?? 'officer@jansetu.local')
+        .trim()
+        .toLowerCase();
+      const emailMatches = cleanEmail === expectedEmail;
+      const passwordMatches = timingSafeEqualHex(sha256Hex(password), sha256Hex(envPassword));
+      if (emailMatches && passwordMatches) {
+        return { ok: true, email: expectedEmail };
+      }
+      return { ok: false };
+    }
+
+    const record = this.db.officer_auth;
+    if (!record?.password_hash) return { ok: false };
+    const emailMatches = cleanEmail === record.email.toLowerCase();
+    const passwordMatches = verifyPassword(password, record.password_hash);
+    if (emailMatches && passwordMatches) {
+      return { ok: true, email: record.email };
+    }
+    return { ok: false };
+  }
+
+  public sanitizeTicketForOfficer(ticket: Ticket): Ticket {
+    const { citizen_access_hash: _hash, embedding: _emb, ...safe } = ticket;
+    return safe;
+  }
+
+  public toCitizenTicketView(ticket: Ticket): CitizenTicketView {
+    return {
+      ref_number: ticket.ref_number,
+      created_at: ticket.created_at,
+      updated_at: ticket.updated_at,
+      status: ticket.status,
+      language: ticket.language,
+      description: ticket.description,
+      category_name: ticket.category_name,
+      subcategory: ticket.subcategory,
+      department_name: ticket.department_name,
+      taluka: ticket.taluka,
+      locality: ticket.locality,
+      citizen_display_name: ticket.citizen_display_name,
+      is_sensitive: ticket.is_sensitive,
+      identity_hidden: ticket.identity_hidden,
+      sla_days: ticket.sla_prediction.sla_days,
+      resolution_note: ticket.resolution_note,
+      dispute_reason: ticket.dispute_reason,
+      citizen_confirmed: ticket.citizen_confirmed,
     };
   }
 
@@ -183,6 +288,7 @@ export class GrievanceStore {
     replaceAll?: boolean;
     delta?: {
       includeMeta?: boolean;
+      includeOfficerAuth?: boolean;
       ticketRefs?: string[];
       incidentIds?: string[];
       auditIds?: string[];
@@ -737,13 +843,14 @@ export class GrievanceStore {
       customAckMessage?: string;
       deferLangfuseSync?: boolean;
     },
-  ): Promise<{ ticket: Ticket; trace: PipelineTrace; ackMessage: string }> {
+  ): Promise<{ ticket: Ticket; trace: PipelineTrace; ackMessage: string; trackingCode: string }> {
     const res = this.insertTicketFromDraftInternal(draft, {
       createdAtIso: new Date().toISOString(),
       elapsedHours: 0,
       embedding: options?.embedding,
       modelName: options?.modelName ?? 'gemini-3.5-flash-lite',
       customAckMessage: options?.customAckMessage,
+      generateTrackingCode: true,
     });
     if (!options?.deferLangfuseSync) {
       await this.emitLangfuseTrace(res.trace);
@@ -784,9 +891,10 @@ export class GrievanceStore {
       },
     });
     return {
-      ticket: res.ticket,
+      ticket: this.sanitizeTicketForOfficer(res.ticket),
       trace: res.trace,
       ackMessage: waNotification?.message ?? '',
+      trackingCode: res.trackingCode ?? '',
     };
   }
 
@@ -798,15 +906,23 @@ export class GrievanceStore {
       embedding?: number[];
       modelName: string;
       customAckMessage?: string;
+      generateTrackingCode?: boolean;
     },
-  ): { ticket: Ticket; trace: PipelineTrace } {
+  ): { ticket: Ticket; trace: PipelineTrace; trackingCode?: string } {
     this.db.sequence += 1;
     const refNumber = `GRV-2026-${this.db.sequence}`;
     const traceId = `TRC-${Date.now().toString(36).toUpperCase()}-${this.db.sequence}`;
-    const category =
-      this.categories.find((c) => c.category_id === draft.category_id) ?? this.categories[0];
+    const matchedCategory = this.categories.find((c) => c.category_id === draft.category_id);
+    const categoryUnknown = !matchedCategory || Boolean(draft.category_unknown);
+    const matchedTaluka = TALUKAS.find(
+      (t) => t.toLowerCase() === (draft.taluka ?? '').trim().toLowerCase(),
+    );
+    const talukaUnknown = !matchedTaluka || Boolean(draft.taluka_unknown);
+    const resolvedTaluka = matchedTaluka ?? 'Unconfirmed';
+    const category = matchedCategory ?? this.categories[0];
     const department =
       this.departments.find((d) => d.department_id === category.department_id) ?? this.departments[0];
+    const trackingCode = opts.generateTrackingCode ? generateTrackingCode() : undefined;
 
     const spans: TraceSpan[] = [];
     const baseMs = Date.parse(opts.createdAtIso);
@@ -827,10 +943,10 @@ export class GrievanceStore {
       name: '1. Multilingual Intake Agent',
       stage: 'intake',
       duration_ms: draft.input_mode === 'voice' ? 840 : 480,
-      status: 'ok',
+      status: categoryUnknown || talukaUnknown ? 'warning' : 'ok',
       model: opts.modelName,
       input_summary: `${draft.input_mode.toUpperCase()} (${draft.language}): "${draft.raw_text.slice(0, 90)}"`,
-      output_summary: `Extracted ${category.category_id} (${category.subcategory}) in ${draft.taluka}, urgency=${draft.urgency}, confidence=${Math.round(draft.confidence * 100)}%.`,
+      output_summary: `Extracted ${categoryUnknown ? 'UNCONFIRMED' : category.category_id} (${categoryUnknown ? 'Needs classification' : category.subcategory}) in ${resolvedTaluka}, urgency=${draft.urgency}, confidence=${Math.round(draft.confidence * 100)}%.`,
     });
 
     // Stage 2: RAG Case Memory
@@ -855,16 +971,19 @@ export class GrievanceStore {
       output_summary: `Retrieved top-${ragEvidence.length} evidence cases (best similarity ${ragEvidence[0]?.similarity ?? 0}). Supporting evidence only.`,
     });
 
-    // Stage 3: Duplicate Detection & Grouping
-    const dupCheck = detectDuplicateGroup({
-      text: `${draft.raw_text} ${draft.description} ${draft.locality}`,
-      categoryId: category.category_id,
-      taluka: draft.taluka,
-      createdAtIso: opts.createdAtIso,
-      existingTickets: this.db.tickets,
-      existingGroups: this.db.incident_groups,
-      embedding: opts.embedding,
-    });
+    // Stage 3: Duplicate Detection & Grouping (only when category & taluka are confirmed)
+    const dupCheck =
+      categoryUnknown || talukaUnknown
+        ? { isDuplicate: false, similarity: 0, matchedTicket: undefined, matchedGroup: undefined }
+        : detectDuplicateGroup({
+            text: `${draft.raw_text} ${draft.description} ${draft.locality}`,
+            categoryId: category.category_id,
+            taluka: resolvedTaluka,
+            createdAtIso: opts.createdAtIso,
+            existingTickets: this.db.tickets,
+            existingGroups: this.db.incident_groups,
+            embedding: opts.embedding,
+          });
 
     let rootIncidentId: string | undefined;
     let duplicateClusterSize = 1;
@@ -931,6 +1050,17 @@ export class GrievanceStore {
       citizenName: draft.citizen_name,
     });
 
+    if (categoryUnknown || talukaUnknown) {
+      policyGate.allowed_auto_action = false;
+      policyGate.action = 'human_review_hold';
+      if (categoryUnknown) {
+        policyGate.reasons.push('Complaint category could not be matched automatically; held for officer verification.');
+      }
+      if (talukaUnknown) {
+        policyGate.reasons.push('Taluka/area could not be matched automatically; held for officer verification.');
+      }
+    }
+
     const { displayName } = maskCitizenIdentity(
       draft.citizen_name,
       refNumber,
@@ -950,7 +1080,7 @@ export class GrievanceStore {
       duration_ms: 42,
       status: policyGate.is_sensitive || policyGate.action === 'human_review_hold' ? 'blocked' : 'ok',
       model: 'deterministic-policy-engine',
-      input_summary: `Master CSV check on ${category.category_id}: sensitive=${category.is_sensitive}, hide_id=${category.identity_hidden}, conf=${Math.round(draft.confidence * 100)}%.`,
+      input_summary: `Master CSV check on ${categoryUnknown ? 'UNCONFIRMED' : category.category_id}: sensitive=${policyGate.is_sensitive}, hide_id=${policyGate.identity_hidden}, conf=${Math.round(draft.confidence * 100)}%.`,
       output_summary: `Decision: ${policyGate.action}. ${policyGate.reasons[policyGate.reasons.length - 1]}`,
     });
 
@@ -983,13 +1113,13 @@ export class GrievanceStore {
       raw_text: draft.raw_text,
       description: draft.description,
       ai_summary: draft.ai_summary,
-      category_id: category.category_id,
-      category_name: category.category_name,
-      subcategory: category.subcategory,
+      category_id: categoryUnknown ? 'UNCONFIRMED' : category.category_id,
+      category_name: categoryUnknown ? 'Unconfirmed — Officer Review' : category.category_name,
+      subcategory: categoryUnknown ? 'Needs classification' : category.subcategory,
       department_id: department.department_id,
       department_name: department.department_name,
       assigned_officer: department.head_officer,
-      taluka: draft.taluka,
+      taluka: resolvedTaluka,
       locality: draft.locality,
       urgency: policyGate.is_sensitive ? 'critical' : draft.urgency,
       sentiment: draft.sentiment,
@@ -1008,10 +1138,11 @@ export class GrievanceStore {
       trace_id: traceId,
       resolution_note:
         status === 'auto_resolved'
-          ? `Automated dispatch completed per routine policy (${category.category_id}); field work order sent to ${category.default_assignee}. Citizen can confirm or dispute anytime.`
+          ? `Work order dispatched to ${category.default_assignee} under routine policy (${category.category_id}). Repair is pending confirmation — use Confirm Fixed or Reopen anytime.`
           : undefined,
       dispute_count: 0,
       embedding: opts.embedding,
+      citizen_access_hash: trackingCode ? hashTrackingCode(trackingCode) : undefined,
     };
 
     this.db.tickets.unshift(ticket);
@@ -1048,15 +1179,15 @@ export class GrievanceStore {
     const defaultAck =
       draft.language === 'mr'
         ? status === 'auto_resolved'
-          ? `तुमची तक्रार ${refNumber} (${department.department_name}) स्वीकारली आहे व प्राथमिक कार्यवाही पूर्ण झाली आहे. असमाधानी असल्यास तुम्ही पुन्हा तक्रार उघडू शकता.`
-          : `तुमची तक्रार ${refNumber} ${department.department_name} कडे मानवी तपासणीसाठी सुपूर्द करण्यात आली आहे. ${policyGate.identity_hidden ? 'तुमची ओळख पूर्णपणे गुप्त ठेवली आहे.' : ''}`
+          ? `तुमची तक्रार ${refNumber} (${department.department_name}) स्वीकारली आहे आणि दुरुस्तीचे काम विभागाकडे पाठवले आहे. काम पूर्ण झाल्याची खात्री होईपर्यंत तुम्ही पुन्हा तक्रार उघडू शकता.`
+          : `तुमची तक्रार ${refNumber} ${department.department_name} कडे अधिकारी तपासणीसाठी सुपूर्द करण्यात आली आहे. ${policyGate.identity_hidden ? 'तुमची ओळख पूर्णपणे गुप्त ठेवली आहे.' : ''}`
         : draft.language === 'hi'
           ? status === 'auto_resolved'
-            ? `आपकी शिकायत ${refNumber} (${department.department_name}) दर्ज कर ली गई है और नियमित समाधान प्रक्रिया पूरी हो गई है।`
+            ? `आपकी शिकायत ${refNumber} (${department.department_name}) दर्ज कर ली गई है और कार्य आदेश संबंधित टीम को भेज दिया गया है। मरम्मत न होने पर आप इसे दोबारा खोल सकते हैं।`
             : `आपकी शिकायत ${refNumber} ${department.department_name} को वरिष्ठ अधिकारी की समीक्षा के लिए भेजी गई है। ${policyGate.identity_hidden ? 'आपकी पहचान पूरी तरह गोपनीय रखी गई है।' : ''}`
           : status === 'auto_resolved'
-            ? `Grievance ${refNumber} was dispatched via ${department.department_name} and marked auto-resolved under routine policy. Use Confirm or Dispute anytime.`
-            : `Grievance ${refNumber} is routed to ${department.department_name} (${status.replace(/_/g, ' ')}). Target SLA: ${category.sla_days} day(s).`;
+            ? `Grievance ${refNumber} has been dispatched to ${department.department_name} (work order sent — awaiting repair confirmation). Use your tracking code anytime to confirm or reopen.`
+            : `Grievance ${refNumber} has been routed to ${department.department_name} (${status === 'human_review_hold' ? 'under officer review' : status.replace(/_/g, ' ')}). Expected response: ${category.sla_days} day(s).`;
 
     const waNotification: NotificationEvent = {
       notification_id: `NTF-WA-${this.db.sequence}`,
@@ -1127,11 +1258,24 @@ export class GrievanceStore {
     };
     this.db.traces.unshift(trace);
 
-    return { ticket, trace };
+    return { ticket, trace, trackingCode };
   }
 
   public getTicket(refNumber: string): Ticket | undefined {
     return this.db.tickets.find((t) => t.ref_number.toLowerCase() === refNumber.trim().toLowerCase());
+  }
+
+  public verifyCitizenOwnership(refNumber: string, trackingCode: string): Ticket | null {
+    const ticket = this.getTicket(refNumber);
+    if (!ticket) return null;
+    if (!verifyTrackingCode(trackingCode, ticket.citizen_access_hash)) return null;
+    return ticket;
+  }
+
+  public trackCitizenTicket(refNumber: string, trackingCode: string): CitizenTicketView | null {
+    const ticket = this.verifyCitizenOwnership(refNumber, trackingCode);
+    if (!ticket) return null;
+    return this.toCitizenTicketView(ticket);
   }
 
   public recordOfficerOrCitizenAction(params: {
@@ -1278,9 +1422,31 @@ export class GrievanceStore {
     };
   }
 
+  public getPublicBootstrap(): PublicBootstrapPayload {
+    return {
+      categories: this.categories.map((c) => ({
+        category_id: c.category_id,
+        category_name: c.category_name,
+        subcategory: c.subcategory,
+        is_sensitive: c.is_sensitive,
+        identity_hidden: c.identity_hidden,
+        sla_days: c.sla_days,
+      })),
+      departments: this.departments.map((d) => ({
+        department_id: d.department_id,
+        department_name: d.department_name,
+        talukas_covered: d.talukas_covered,
+      })),
+      talukas: TALUKAS,
+      demo_scenarios: DEMO_SCENARIOS,
+      gemini_configured: isGeminiConfigured(),
+      officer_auth: this.getOfficerAuthStatus(),
+    };
+  }
+
   public getAppState(): AppStatePayload {
     return {
-      tickets: this.db.tickets,
+      tickets: this.db.tickets.map((t) => this.sanitizeTicketForOfficer(t)),
       incident_groups: this.db.incident_groups,
       audit_logs: this.db.audit_logs,
       traces: this.db.traces,
@@ -1298,15 +1464,16 @@ export class GrievanceStore {
   }
 
   public async resetDemoState(): Promise<AppStatePayload> {
+    const preservedAuth = this.db.officer_auth ?? null;
     if (this.pgDb) {
       this.seedDemoRecords();
+      this.db.officer_auth = preservedAuth;
       await this.persist({ replaceAll: true });
       return this.getAppState();
     }
-    if (fs.existsSync(DB_FILE)) {
-      fs.unlinkSync(DB_FILE);
-    }
-    this.db = this.loadOrSeedJsonDatabase();
+    this.seedDemoRecords();
+    this.db.officer_auth = preservedAuth;
+    fs.writeFileSync(DB_FILE, JSON.stringify(this.db, null, 2), 'utf-8');
     return this.getAppState();
   }
 }

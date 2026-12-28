@@ -8,6 +8,8 @@ import type {
   WebhookEvent,
 } from '../src/core/types';
 
+import type { OfficerCredentialRecord } from './auth';
+
 export interface DatabaseState {
   sequence: number;
   incident_sequence: number;
@@ -17,6 +19,7 @@ export interface DatabaseState {
   traces: PipelineTrace[];
   webhooks: WebhookEvent[];
   notifications: NotificationEvent[];
+  officer_auth?: OfficerCredentialRecord | null;
 }
 
 function resolveSslConfig(connectionString: string): PoolConfig['ssl'] {
@@ -117,6 +120,13 @@ export class PostgresDatabase {
         data JSONB NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS officer_auth (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        email TEXT NOT NULL,
+        password_hash TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
       CREATE INDEX IF NOT EXISTS idx_tickets_status ON tickets (status);
       CREATE INDEX IF NOT EXISTS idx_tickets_taluka ON tickets (taluka);
       CREATE INDEX IF NOT EXISTS idx_audit_logs_ticket_ref ON audit_logs (ticket_ref);
@@ -137,7 +147,7 @@ export class PostgresDatabase {
       return null;
     }
 
-    const [groupsRes, auditsRes, tracesRes, webhooksRes, notificationsRes] = await Promise.all([
+    const [groupsRes, auditsRes, tracesRes, webhooksRes, notificationsRes, authRes] = await Promise.all([
       this.pool.query<{ data: IncidentGroup }>(
         'SELECT data FROM incident_groups ORDER BY updated_at DESC',
       ),
@@ -153,8 +163,12 @@ export class PostgresDatabase {
       this.pool.query<{ data: NotificationEvent }>(
         'SELECT data FROM notifications ORDER BY timestamp DESC',
       ),
+      this.pool.query<{ email: string; password_hash: string; created_at: string }>(
+        'SELECT email, password_hash, created_at FROM officer_auth WHERE id = 1',
+      ),
     ]);
 
+    const authRow = authRes.rows[0];
     return {
       sequence: Number(metaRes.rows[0].sequence),
       incident_sequence: Number(metaRes.rows[0].incident_sequence),
@@ -164,6 +178,13 @@ export class PostgresDatabase {
       traces: tracesRes.rows.map((r) => r.data),
       webhooks: webhooksRes.rows.map((r) => r.data),
       notifications: notificationsRes.rows.map((r) => r.data),
+      officer_auth: authRow
+        ? {
+            email: authRow.email,
+            password_hash: authRow.password_hash,
+            created_at: new Date(authRow.created_at).toISOString(),
+          }
+        : null,
     };
   }
 
@@ -172,6 +193,7 @@ export class PostgresDatabase {
       state,
       {
         includeMeta: true,
+        includeOfficerAuth: Boolean(state.officer_auth),
         ticketRefs: state.tickets.map((t) => t.ref_number),
         incidentIds: state.incident_groups.map((g) => g.incident_id),
         auditIds: state.audit_logs.map((a) => a.audit_id),
@@ -187,6 +209,7 @@ export class PostgresDatabase {
     state: DatabaseState,
     delta: {
       includeMeta?: boolean;
+      includeOfficerAuth?: boolean;
       ticketRefs?: string[];
       incidentIds?: string[];
       auditIds?: string[];
@@ -201,6 +224,7 @@ export class PostgresDatabase {
       await client.query('BEGIN');
 
       if (options?.replaceAll) {
+        // Note: officer_auth is intentionally preserved across demo resets
         await client.query(
           'TRUNCATE TABLE notifications, webhooks, traces, audit_logs, incident_groups, tickets, app_meta',
         );
@@ -215,6 +239,21 @@ export class PostgresDatabase {
              incident_sequence = EXCLUDED.incident_sequence,
              updated_at = NOW()`,
           [state.sequence, state.incident_sequence],
+        );
+      }
+
+      if (delta.includeOfficerAuth && state.officer_auth) {
+        await client.query(
+          `INSERT INTO officer_auth (id, email, password_hash, created_at)
+           VALUES (1, $1, $2, $3)
+           ON CONFLICT (id) DO UPDATE SET
+             email = EXCLUDED.email,
+             password_hash = EXCLUDED.password_hash`,
+          [
+            state.officer_auth.email,
+            state.officer_auth.password_hash,
+            safeIso(state.officer_auth.created_at),
+          ],
         );
       }
 

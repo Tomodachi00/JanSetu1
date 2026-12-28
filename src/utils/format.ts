@@ -3,7 +3,7 @@ import type { SlaRiskLevel, SupportedLanguage, TicketStatus } from '../core/type
 export function formatStatusLabel(status: TicketStatus): string {
   switch (status) {
     case 'auto_resolved':
-      return 'Auto-Resolved';
+      return 'Dispatched';
     case 'human_review_hold':
       return 'Human Review Hold';
     case 'in_progress':

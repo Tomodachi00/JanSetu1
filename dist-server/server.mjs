@@ -224,11 +224,15 @@ function maskCitizenIdentity(rawName, refSeed, hide) {
 function evaluatePolicyGate(params) {
   const { category, confidence, rawText, refSeed, citizenName } = params;
   const reasons = [];
-  const sensitiveTextFlag = /bribe|corrupt|harass|abuse|threat|violence|child\s*labor|molest|रिश्वत|लाच|छेड़छाड़|गोपनीय|नाव गुप्त|नाम.*गुप्त/i.test(
+  const sensitiveTextFlag = /bribe|bribing|corrupt|extort|blackmail|commission|cut\s*money|under\s*table|rishwat|rishvat|ghus|ghoos|lach|laach|hafta|vasooli|vasuli|bhrashtachar|pais[ae]\s*(mang|maang|dene|de)|harass|abuse|threat|violence|assault|stalk|molest|child\s*labou?r|domestic\s*violence|dowry|dahej|hunda|chedchad|chhedchhad|chhedkhani|dhamki|marpit|mara\s*mari|balatkar|atyachar|ashleel|badtameezi|pichha|peecha|whistle\s*blow|रिश्वत|घूस|लाच|भ्रष्टाचार|हफ्ता|वसूली|छेड़छाड़|छेडछाड|धमकी|मारहाण|मारपीट|अत्याचार|दहेज|हुंडा|ब्लैकमेल|असुरक्षित|गोपनीय|नाव\s*गुप्त|नाम.*गुप्त|ओळख\s*गुप्त|पहचान\s*गुप्त/i.test(
     rawText
   );
   const is_sensitive = Boolean(category.is_sensitive || sensitiveTextFlag);
-  const identity_hidden = Boolean(category.identity_hidden || /anonymous|identity|नाम.*गुप्त|नाव.*गुप्त|गोपनीय/i.test(rawText));
+  const identity_hidden = Boolean(
+    category.identity_hidden || /anonymous|identity|hide\s*(my\s*)?name|keep\s*(it\s*)?secret|do\s*not\s*reveal|confidential|gopya|gopniya|gupt|naam\s*gupt|naav\s*gupt|naam\s*chhupa|naav\s*lapva|नाम.*गुप्त|नाव.*गुप्त|ओळख.*गुप्त|पहचान.*गुप्त|गुप्त\s*ठेवा|गोपनीय/i.test(
+      rawText
+    )
+  );
   const { maskedId } = maskCitizenIdentity(citizenName, refSeed, identity_hidden);
   if (category.is_sensitive) {
     reasons.push(`Master policy flags ${category.category_id} (${category.subcategory}) as Sensitive.`);
@@ -273,7 +277,7 @@ function evaluatePolicyGate(params) {
   }
   if (category.auto_resolve_allowed) {
     reasons.push(
-      `Routine category ${category.category_id} allows automated workflow resolution at confidence ${(confidence * 100).toFixed(0)}%.`
+      `Routine category ${category.category_id} allows automated work-order dispatch at confidence ${(confidence * 100).toFixed(0)}%.`
     );
     return {
       allowed_auto_action: true,
@@ -419,21 +423,21 @@ function transitionTicketStatus(params) {
         return {
           ok: false,
           nextStatus: ticket.status,
-          error: "Only resolved or auto-resolved tickets can be confirmed by the citizen.",
+          error: "Only dispatched or resolved tickets can be confirmed by the citizen.",
           summary: "Invalid confirm transition."
         };
       }
       return {
         ok: true,
         nextStatus: "resolved",
-        summary: "Citizen confirmed satisfactory resolution."
+        summary: "Citizen confirmed the work is fixed."
       };
     case "dispute":
       if (ticket.status !== "resolved" && ticket.status !== "auto_resolved") {
         return {
           ok: false,
           nextStatus: ticket.status,
-          error: "Only resolved or auto-resolved tickets can be disputed.",
+          error: "Only dispatched or resolved tickets can be disputed.",
           summary: "Invalid dispute transition."
         };
       }
@@ -483,6 +487,89 @@ function transitionTicketStatus(params) {
         summary: "Ticket reopened and returned to human review queue."
       };
   }
+}
+
+// server/auth.ts
+import crypto from "crypto";
+var SESSION_TTL_MS = 12 * 60 * 60 * 1e3;
+var sessions = /* @__PURE__ */ new Map();
+function sha256Hex(value) {
+  return crypto.createHash("sha256").update(value).digest("hex");
+}
+function timingSafeEqualHex(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  try {
+    return crypto.timingSafeEqual(Buffer.from(a, "hex"), Buffer.from(b, "hex"));
+  } catch {
+    return false;
+  }
+}
+function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString("hex");
+  const derived = crypto.scryptSync(password, salt, 64).toString("hex");
+  return `${salt}:${derived}`;
+}
+function verifyPassword(password, storedHash) {
+  const parts = storedHash.split(":");
+  if (parts.length !== 2) return false;
+  const [salt, keyHex] = parts;
+  if (!salt || !keyHex) return false;
+  try {
+    const derived = crypto.scryptSync(password, salt, 64);
+    const stored = Buffer.from(keyHex, "hex");
+    if (derived.length !== stored.length) return false;
+    return crypto.timingSafeEqual(derived, stored);
+  } catch {
+    return false;
+  }
+}
+function createOfficerSession(email) {
+  const now = Date.now();
+  for (const [key, sess] of sessions.entries()) {
+    if (sess.expiresAtMs <= now) sessions.delete(key);
+  }
+  const token = crypto.randomBytes(32).toString("base64url");
+  const expiresAtMs = now + SESSION_TTL_MS;
+  sessions.set(sha256Hex(token), { email, role: "officer", expiresAtMs });
+  return { token, expiresAt: new Date(expiresAtMs).toISOString() };
+}
+function verifyOfficerSession(authHeader) {
+  if (!authHeader || !authHeader.startsWith("Bearer ")) return null;
+  const token = authHeader.slice(7).trim();
+  if (!token) return null;
+  const record = sessions.get(sha256Hex(token));
+  if (!record) return null;
+  if (record.expiresAtMs <= Date.now()) {
+    sessions.delete(sha256Hex(token));
+    return null;
+  }
+  return { email: record.email, role: record.role };
+}
+function revokeOfficerSession(authHeader) {
+  if (!authHeader || !authHeader.startsWith("Bearer ")) return;
+  const token = authHeader.slice(7).trim();
+  if (!token) return;
+  sessions.delete(sha256Hex(token));
+}
+var CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+function generateTrackingCode() {
+  const bytes = crypto.randomBytes(8);
+  let chars = "";
+  for (let i = 0; i < 8; i++) {
+    chars += CODE_ALPHABET[bytes[i] % CODE_ALPHABET.length];
+  }
+  return `JS-${chars.slice(0, 4)}-${chars.slice(4, 8)}`;
+}
+function normalizeTrackingCode(code) {
+  return code.trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
+}
+function hashTrackingCode(code) {
+  return sha256Hex(normalizeTrackingCode(code));
+}
+function verifyTrackingCode(providedCode, storedHash) {
+  if (!providedCode || !storedHash) return false;
+  const computed = hashTrackingCode(providedCode);
+  return timingSafeEqualHex(computed, storedHash);
 }
 
 // server/gemini.ts
@@ -1553,28 +1640,47 @@ ${categoryListText}`;
     store: false
   });
   const parsed = extractJsonObject(interaction.output_text);
-  const matchedCat = params.categories.find((c) => c.category_id === parsed.category_id) ?? params.categories[0];
-  const validTaluka = TALUKAS.find((t) => t.toLowerCase() === (parsed.taluka ?? "").toLowerCase()) ?? TALUKAS[0];
+  const matchedCat = params.categories.find(
+    (c) => c.category_id.toUpperCase() === (parsed.category_id ?? "").trim().toUpperCase()
+  );
+  const categoryUnknown = !matchedCat;
+  const validTaluka = TALUKAS.find(
+    (t) => t.toLowerCase() === (parsed.taluka ?? "").trim().toLowerCase()
+  );
+  const talukaUnknown = !validTaluka;
+  const missingDetails = Array.isArray(parsed.missing_details) ? parsed.missing_details.slice(0, 4) : [];
+  if (categoryUnknown && !missingDetails.some((d) => /category|type/i.test(d))) {
+    missingDetails.unshift("Issue type (please select from list)");
+  }
+  if (talukaUnknown && !missingDetails.some((d) => /taluka|area/i.test(d))) {
+    missingDetails.unshift("Taluka / area (please select from list)");
+  }
+  let safeConfidence = Math.min(0.99, Math.max(0.2, Number(parsed.confidence.toFixed(2))));
+  if (categoryUnknown || talukaUnknown) {
+    safeConfidence = Math.min(safeConfidence, 0.55);
+  }
   const draft = {
     draft_id: `DRF-${Date.now().toString(36).toUpperCase()}`,
     language: ["en", "hi", "mr"].includes(parsed.language) ? parsed.language : params.preferredLanguage ?? "en",
     raw_text: params.text?.trim() || parsed.transcript?.trim() || parsed.description,
     transcript: parsed.transcript?.trim() || void 0,
     input_mode: params.audioBase64 ? "voice" : "text",
-    category_id: matchedCat.category_id,
-    category_name: matchedCat.category_name,
-    subcategory: matchedCat.subcategory,
+    category_id: matchedCat?.category_id ?? "",
+    category_name: matchedCat?.category_name ?? "Unconfirmed \u2014 Officer Review",
+    subcategory: matchedCat?.subcategory ?? "Needs Classification",
     description: parsed.description.trim(),
-    taluka: validTaluka,
+    taluka: validTaluka ?? "",
     locality: parsed.locality?.trim() || "Unspecified landmark",
     urgency: parsed.urgency,
     sentiment: parsed.sentiment,
-    confidence: Math.min(0.99, Math.max(0.2, Number(parsed.confidence.toFixed(2)))),
-    missing_details: Array.isArray(parsed.missing_details) ? parsed.missing_details.slice(0, 4) : [],
+    confidence: safeConfidence,
+    missing_details: missingDetails.slice(0, 5),
     follow_up_question: parsed.follow_up_question?.trim() || void 0,
     ai_summary: parsed.ai_summary?.trim() || parsed.description.slice(0, 140),
     citizen_name: params.citizenName?.trim() || void 0,
-    citizen_contact: params.citizenContact?.trim() || void 0
+    citizen_contact: params.citizenContact?.trim() || void 0,
+    category_unknown: categoryUnknown || void 0,
+    taluka_unknown: talukaUnknown || void 0
   };
   return { draft, model, latencyMs: Date.now() - start };
 }
@@ -1677,7 +1783,7 @@ Do NOT claim a sensitive case is resolved or closed. Mention the unique referenc
 }
 
 // server/store.ts
-import crypto from "crypto";
+import crypto2 from "crypto";
 import fs from "fs";
 import path from "path";
 
@@ -1775,6 +1881,13 @@ var PostgresDatabase = class {
         data JSONB NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS officer_auth (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        email TEXT NOT NULL,
+        password_hash TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
       CREATE INDEX IF NOT EXISTS idx_tickets_status ON tickets (status);
       CREATE INDEX IF NOT EXISTS idx_tickets_taluka ON tickets (taluka);
       CREATE INDEX IF NOT EXISTS idx_audit_logs_ticket_ref ON audit_logs (ticket_ref);
@@ -1792,7 +1905,7 @@ var PostgresDatabase = class {
     if (metaRes.rowCount === 0 || ticketsRes.rows.length === 0) {
       return null;
     }
-    const [groupsRes, auditsRes, tracesRes, webhooksRes, notificationsRes] = await Promise.all([
+    const [groupsRes, auditsRes, tracesRes, webhooksRes, notificationsRes, authRes] = await Promise.all([
       this.pool.query(
         "SELECT data FROM incident_groups ORDER BY updated_at DESC"
       ),
@@ -1807,8 +1920,12 @@ var PostgresDatabase = class {
       ),
       this.pool.query(
         "SELECT data FROM notifications ORDER BY timestamp DESC"
+      ),
+      this.pool.query(
+        "SELECT email, password_hash, created_at FROM officer_auth WHERE id = 1"
       )
     ]);
+    const authRow = authRes.rows[0];
     return {
       sequence: Number(metaRes.rows[0].sequence),
       incident_sequence: Number(metaRes.rows[0].incident_sequence),
@@ -1817,7 +1934,12 @@ var PostgresDatabase = class {
       audit_logs: auditsRes.rows.map((r) => r.data),
       traces: tracesRes.rows.map((r) => r.data),
       webhooks: webhooksRes.rows.map((r) => r.data),
-      notifications: notificationsRes.rows.map((r) => r.data)
+      notifications: notificationsRes.rows.map((r) => r.data),
+      officer_auth: authRow ? {
+        email: authRow.email,
+        password_hash: authRow.password_hash,
+        created_at: new Date(authRow.created_at).toISOString()
+      } : null
     };
   }
   async saveState(state, options) {
@@ -1825,6 +1947,7 @@ var PostgresDatabase = class {
       state,
       {
         includeMeta: true,
+        includeOfficerAuth: Boolean(state.officer_auth),
         ticketRefs: state.tickets.map((t) => t.ref_number),
         incidentIds: state.incident_groups.map((g) => g.incident_id),
         auditIds: state.audit_logs.map((a) => a.audit_id),
@@ -1853,6 +1976,20 @@ var PostgresDatabase = class {
              incident_sequence = EXCLUDED.incident_sequence,
              updated_at = NOW()`,
           [state.sequence, state.incident_sequence]
+        );
+      }
+      if (delta.includeOfficerAuth && state.officer_auth) {
+        await client.query(
+          `INSERT INTO officer_auth (id, email, password_hash, created_at)
+           VALUES (1, $1, $2, $3)
+           ON CONFLICT (id) DO UPDATE SET
+             email = EXCLUDED.email,
+             password_hash = EXCLUDED.password_hash`,
+          [
+            state.officer_auth.email,
+            state.officer_auth.password_hash,
+            safeIso(state.officer_auth.created_at)
+          ]
         );
       }
       const ticketSet = new Set(delta.ticketRefs ?? []);
@@ -2024,7 +2161,89 @@ var GrievanceStore = class {
       audit_logs: [],
       traces: [],
       webhooks: [],
-      notifications: []
+      notifications: [],
+      officer_auth: null
+    };
+  }
+  getOfficerAuthStatus() {
+    const envPassword = (process.env.OFFICER_ADMIN_PASSWORD ?? "").trim();
+    if (envPassword.length > 0) {
+      return { needs_setup: false, env_configured: true };
+    }
+    if (this.db.officer_auth?.password_hash) {
+      return { needs_setup: false, env_configured: false };
+    }
+    return { needs_setup: true, env_configured: false };
+  }
+  async claimInitialOfficerAuth(email, password) {
+    const status = this.getOfficerAuthStatus();
+    if (status.env_configured) {
+      throw new Error("Officer login is already configured via server environment variables.");
+    }
+    if (!status.needs_setup) {
+      throw new Error("Officer account has already been set up. Please sign in.");
+    }
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      throw new Error("Please enter a valid officer email address.");
+    }
+    if (password.length < 8) {
+      throw new Error("Password must be at least 8 characters long.");
+    }
+    this.db.officer_auth = {
+      email: cleanEmail,
+      password_hash: hashPassword(password),
+      created_at: (/* @__PURE__ */ new Date()).toISOString()
+    };
+    await this.persist({ delta: { includeOfficerAuth: true } });
+    return { email: cleanEmail };
+  }
+  verifyOfficerLogin(email, password) {
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail || !password) return { ok: false };
+    const envPassword = (process.env.OFFICER_ADMIN_PASSWORD ?? "").trim();
+    if (envPassword.length > 0) {
+      const expectedEmail = (process.env.OFFICER_ADMIN_EMAIL ?? "officer@jansetu.local").trim().toLowerCase();
+      const emailMatches2 = cleanEmail === expectedEmail;
+      const passwordMatches2 = timingSafeEqualHex(sha256Hex(password), sha256Hex(envPassword));
+      if (emailMatches2 && passwordMatches2) {
+        return { ok: true, email: expectedEmail };
+      }
+      return { ok: false };
+    }
+    const record = this.db.officer_auth;
+    if (!record?.password_hash) return { ok: false };
+    const emailMatches = cleanEmail === record.email.toLowerCase();
+    const passwordMatches = verifyPassword(password, record.password_hash);
+    if (emailMatches && passwordMatches) {
+      return { ok: true, email: record.email };
+    }
+    return { ok: false };
+  }
+  sanitizeTicketForOfficer(ticket) {
+    const { citizen_access_hash: _hash, embedding: _emb, ...safe } = ticket;
+    return safe;
+  }
+  toCitizenTicketView(ticket) {
+    return {
+      ref_number: ticket.ref_number,
+      created_at: ticket.created_at,
+      updated_at: ticket.updated_at,
+      status: ticket.status,
+      language: ticket.language,
+      description: ticket.description,
+      category_name: ticket.category_name,
+      subcategory: ticket.subcategory,
+      department_name: ticket.department_name,
+      taluka: ticket.taluka,
+      locality: ticket.locality,
+      citizen_display_name: ticket.citizen_display_name,
+      is_sensitive: ticket.is_sensitive,
+      identity_hidden: ticket.identity_hidden,
+      sla_days: ticket.sla_prediction.sla_days,
+      resolution_note: ticket.resolution_note,
+      dispute_reason: ticket.dispute_reason,
+      citizen_confirmed: ticket.citizen_confirmed
     };
   }
   getStorageBackend() {
@@ -2164,10 +2383,10 @@ var GrievanceStore = class {
     return `+91-*****-${digits.slice(-4)}`;
   }
   toOtelTraceId(id) {
-    return crypto.createHash("sha256").update(`trace:${id}`).digest("hex").slice(0, 32);
+    return crypto2.createHash("sha256").update(`trace:${id}`).digest("hex").slice(0, 32);
   }
   toOtelSpanId(id) {
-    return crypto.createHash("sha256").update(`span:${id}`).digest("hex").slice(0, 16);
+    return crypto2.createHash("sha256").update(`span:${id}`).digest("hex").slice(0, 16);
   }
   toUnixNano(ms) {
     const safeMs = Number.isFinite(ms) && ms > 0 ? Math.round(ms) : Date.now();
@@ -2582,7 +2801,8 @@ var GrievanceStore = class {
       elapsedHours: 0,
       embedding: options?.embedding,
       modelName: options?.modelName ?? "gemini-3.5-flash-lite",
-      customAckMessage: options?.customAckMessage
+      customAckMessage: options?.customAckMessage,
+      generateTrackingCode: true
     });
     if (!options?.deferLangfuseSync) {
       await this.emitLangfuseTrace(res.trace);
@@ -2623,17 +2843,26 @@ var GrievanceStore = class {
       }
     });
     return {
-      ticket: res.ticket,
+      ticket: this.sanitizeTicketForOfficer(res.ticket),
       trace: res.trace,
-      ackMessage: waNotification?.message ?? ""
+      ackMessage: waNotification?.message ?? "",
+      trackingCode: res.trackingCode ?? ""
     };
   }
   insertTicketFromDraftInternal(draft, opts) {
     this.db.sequence += 1;
     const refNumber = `GRV-2026-${this.db.sequence}`;
     const traceId = `TRC-${Date.now().toString(36).toUpperCase()}-${this.db.sequence}`;
-    const category = this.categories.find((c) => c.category_id === draft.category_id) ?? this.categories[0];
+    const matchedCategory = this.categories.find((c) => c.category_id === draft.category_id);
+    const categoryUnknown = !matchedCategory || Boolean(draft.category_unknown);
+    const matchedTaluka = TALUKAS.find(
+      (t) => t.toLowerCase() === (draft.taluka ?? "").trim().toLowerCase()
+    );
+    const talukaUnknown = !matchedTaluka || Boolean(draft.taluka_unknown);
+    const resolvedTaluka = matchedTaluka ?? "Unconfirmed";
+    const category = matchedCategory ?? this.categories[0];
     const department = this.departments.find((d) => d.department_id === category.department_id) ?? this.departments[0];
+    const trackingCode = opts.generateTrackingCode ? generateTrackingCode() : void 0;
     const spans = [];
     const baseMs = Date.parse(opts.createdAtIso);
     let offsetMs = 0;
@@ -2650,10 +2879,10 @@ var GrievanceStore = class {
       name: "1. Multilingual Intake Agent",
       stage: "intake",
       duration_ms: draft.input_mode === "voice" ? 840 : 480,
-      status: "ok",
+      status: categoryUnknown || talukaUnknown ? "warning" : "ok",
       model: opts.modelName,
       input_summary: `${draft.input_mode.toUpperCase()} (${draft.language}): "${draft.raw_text.slice(0, 90)}"`,
-      output_summary: `Extracted ${category.category_id} (${category.subcategory}) in ${draft.taluka}, urgency=${draft.urgency}, confidence=${Math.round(draft.confidence * 100)}%.`
+      output_summary: `Extracted ${categoryUnknown ? "UNCONFIRMED" : category.category_id} (${categoryUnknown ? "Needs classification" : category.subcategory}) in ${resolvedTaluka}, urgency=${draft.urgency}, confidence=${Math.round(draft.confidence * 100)}%.`
     });
     const ragEvidence = retrieveSimilarCases({
       queryText: `${draft.raw_text} ${draft.description} ${draft.taluka}`,
@@ -2674,10 +2903,10 @@ var GrievanceStore = class {
       input_summary: `Query vector across ${this.history.length} historical cases (taluka=${draft.taluka}, cat=${category.category_id}).`,
       output_summary: `Retrieved top-${ragEvidence.length} evidence cases (best similarity ${ragEvidence[0]?.similarity ?? 0}). Supporting evidence only.`
     });
-    const dupCheck = detectDuplicateGroup({
+    const dupCheck = categoryUnknown || talukaUnknown ? { isDuplicate: false, similarity: 0, matchedTicket: void 0, matchedGroup: void 0 } : detectDuplicateGroup({
       text: `${draft.raw_text} ${draft.description} ${draft.locality}`,
       categoryId: category.category_id,
-      taluka: draft.taluka,
+      taluka: resolvedTaluka,
       createdAtIso: opts.createdAtIso,
       existingTickets: this.db.tickets,
       existingGroups: this.db.incident_groups,
@@ -2739,6 +2968,16 @@ var GrievanceStore = class {
       refSeed: refNumber,
       citizenName: draft.citizen_name
     });
+    if (categoryUnknown || talukaUnknown) {
+      policyGate.allowed_auto_action = false;
+      policyGate.action = "human_review_hold";
+      if (categoryUnknown) {
+        policyGate.reasons.push("Complaint category could not be matched automatically; held for officer verification.");
+      }
+      if (talukaUnknown) {
+        policyGate.reasons.push("Taluka/area could not be matched automatically; held for officer verification.");
+      }
+    }
     const { displayName } = maskCitizenIdentity(
       draft.citizen_name,
       refNumber,
@@ -2751,7 +2990,7 @@ var GrievanceStore = class {
       duration_ms: 42,
       status: policyGate.is_sensitive || policyGate.action === "human_review_hold" ? "blocked" : "ok",
       model: "deterministic-policy-engine",
-      input_summary: `Master CSV check on ${category.category_id}: sensitive=${category.is_sensitive}, hide_id=${category.identity_hidden}, conf=${Math.round(draft.confidence * 100)}%.`,
+      input_summary: `Master CSV check on ${categoryUnknown ? "UNCONFIRMED" : category.category_id}: sensitive=${policyGate.is_sensitive}, hide_id=${policyGate.identity_hidden}, conf=${Math.round(draft.confidence * 100)}%.`,
       output_summary: `Decision: ${policyGate.action}. ${policyGate.reasons[policyGate.reasons.length - 1]}`
     });
     const slaPrediction = predictSlaRisk({
@@ -2780,13 +3019,13 @@ var GrievanceStore = class {
       raw_text: draft.raw_text,
       description: draft.description,
       ai_summary: draft.ai_summary,
-      category_id: category.category_id,
-      category_name: category.category_name,
-      subcategory: category.subcategory,
+      category_id: categoryUnknown ? "UNCONFIRMED" : category.category_id,
+      category_name: categoryUnknown ? "Unconfirmed \u2014 Officer Review" : category.category_name,
+      subcategory: categoryUnknown ? "Needs classification" : category.subcategory,
       department_id: department.department_id,
       department_name: department.department_name,
       assigned_officer: department.head_officer,
-      taluka: draft.taluka,
+      taluka: resolvedTaluka,
       locality: draft.locality,
       urgency: policyGate.is_sensitive ? "critical" : draft.urgency,
       sentiment: draft.sentiment,
@@ -2801,9 +3040,10 @@ var GrievanceStore = class {
       rag_evidence: ragEvidence,
       sla_prediction: slaPrediction,
       trace_id: traceId,
-      resolution_note: status === "auto_resolved" ? `Automated dispatch completed per routine policy (${category.category_id}); field work order sent to ${category.default_assignee}. Citizen can confirm or dispute anytime.` : void 0,
+      resolution_note: status === "auto_resolved" ? `Work order dispatched to ${category.default_assignee} under routine policy (${category.category_id}). Repair is pending confirmation \u2014 use Confirm Fixed or Reopen anytime.` : void 0,
       dispute_count: 0,
-      embedding: opts.embedding
+      embedding: opts.embedding,
+      citizen_access_hash: trackingCode ? hashTrackingCode(trackingCode) : void 0
     };
     this.db.tickets.unshift(ticket);
     const webhookEvent = {
@@ -2826,7 +3066,7 @@ var GrievanceStore = class {
       }
     };
     this.db.webhooks.unshift(webhookEvent);
-    const defaultAck = draft.language === "mr" ? status === "auto_resolved" ? `\u0924\u0941\u092E\u091A\u0940 \u0924\u0915\u094D\u0930\u093E\u0930 ${refNumber} (${department.department_name}) \u0938\u094D\u0935\u0940\u0915\u093E\u0930\u0932\u0940 \u0906\u0939\u0947 \u0935 \u092A\u094D\u0930\u093E\u0925\u092E\u093F\u0915 \u0915\u093E\u0930\u094D\u092F\u0935\u093E\u0939\u0940 \u092A\u0942\u0930\u094D\u0923 \u091D\u093E\u0932\u0940 \u0906\u0939\u0947. \u0905\u0938\u092E\u093E\u0927\u093E\u0928\u0940 \u0905\u0938\u0932\u094D\u092F\u093E\u0938 \u0924\u0941\u092E\u094D\u0939\u0940 \u092A\u0941\u0928\u094D\u0939\u093E \u0924\u0915\u094D\u0930\u093E\u0930 \u0909\u0918\u0921\u0942 \u0936\u0915\u0924\u093E.` : `\u0924\u0941\u092E\u091A\u0940 \u0924\u0915\u094D\u0930\u093E\u0930 ${refNumber} ${department.department_name} \u0915\u0921\u0947 \u092E\u093E\u0928\u0935\u0940 \u0924\u092A\u093E\u0938\u0923\u0940\u0938\u093E\u0920\u0940 \u0938\u0941\u092A\u0942\u0930\u094D\u0926 \u0915\u0930\u0923\u094D\u092F\u093E\u0924 \u0906\u0932\u0940 \u0906\u0939\u0947. ${policyGate.identity_hidden ? "\u0924\u0941\u092E\u091A\u0940 \u0913\u0933\u0916 \u092A\u0942\u0930\u094D\u0923\u092A\u0923\u0947 \u0917\u0941\u092A\u094D\u0924 \u0920\u0947\u0935\u0932\u0940 \u0906\u0939\u0947." : ""}` : draft.language === "hi" ? status === "auto_resolved" ? `\u0906\u092A\u0915\u0940 \u0936\u093F\u0915\u093E\u092F\u0924 ${refNumber} (${department.department_name}) \u0926\u0930\u094D\u091C \u0915\u0930 \u0932\u0940 \u0917\u0908 \u0939\u0948 \u0914\u0930 \u0928\u093F\u092F\u092E\u093F\u0924 \u0938\u092E\u093E\u0927\u093E\u0928 \u092A\u094D\u0930\u0915\u094D\u0930\u093F\u092F\u093E \u092A\u0942\u0930\u0940 \u0939\u094B \u0917\u0908 \u0939\u0948\u0964` : `\u0906\u092A\u0915\u0940 \u0936\u093F\u0915\u093E\u092F\u0924 ${refNumber} ${department.department_name} \u0915\u094B \u0935\u0930\u093F\u0937\u094D\u0920 \u0905\u0927\u093F\u0915\u093E\u0930\u0940 \u0915\u0940 \u0938\u092E\u0940\u0915\u094D\u0937\u093E \u0915\u0947 \u0932\u093F\u090F \u092D\u0947\u091C\u0940 \u0917\u0908 \u0939\u0948\u0964 ${policyGate.identity_hidden ? "\u0906\u092A\u0915\u0940 \u092A\u0939\u091A\u093E\u0928 \u092A\u0942\u0930\u0940 \u0924\u0930\u0939 \u0917\u094B\u092A\u0928\u0940\u092F \u0930\u0916\u0940 \u0917\u0908 \u0939\u0948\u0964" : ""}` : status === "auto_resolved" ? `Grievance ${refNumber} was dispatched via ${department.department_name} and marked auto-resolved under routine policy. Use Confirm or Dispute anytime.` : `Grievance ${refNumber} is routed to ${department.department_name} (${status.replace(/_/g, " ")}). Target SLA: ${category.sla_days} day(s).`;
+    const defaultAck = draft.language === "mr" ? status === "auto_resolved" ? `\u0924\u0941\u092E\u091A\u0940 \u0924\u0915\u094D\u0930\u093E\u0930 ${refNumber} (${department.department_name}) \u0938\u094D\u0935\u0940\u0915\u093E\u0930\u0932\u0940 \u0906\u0939\u0947 \u0906\u0923\u093F \u0926\u0941\u0930\u0941\u0938\u094D\u0924\u0940\u091A\u0947 \u0915\u093E\u092E \u0935\u093F\u092D\u093E\u0917\u093E\u0915\u0921\u0947 \u092A\u093E\u0920\u0935\u0932\u0947 \u0906\u0939\u0947. \u0915\u093E\u092E \u092A\u0942\u0930\u094D\u0923 \u091D\u093E\u0932\u094D\u092F\u093E\u091A\u0940 \u0916\u093E\u0924\u094D\u0930\u0940 \u0939\u094B\u0908\u092A\u0930\u094D\u092F\u0902\u0924 \u0924\u0941\u092E\u094D\u0939\u0940 \u092A\u0941\u0928\u094D\u0939\u093E \u0924\u0915\u094D\u0930\u093E\u0930 \u0909\u0918\u0921\u0942 \u0936\u0915\u0924\u093E.` : `\u0924\u0941\u092E\u091A\u0940 \u0924\u0915\u094D\u0930\u093E\u0930 ${refNumber} ${department.department_name} \u0915\u0921\u0947 \u0905\u0927\u093F\u0915\u093E\u0930\u0940 \u0924\u092A\u093E\u0938\u0923\u0940\u0938\u093E\u0920\u0940 \u0938\u0941\u092A\u0942\u0930\u094D\u0926 \u0915\u0930\u0923\u094D\u092F\u093E\u0924 \u0906\u0932\u0940 \u0906\u0939\u0947. ${policyGate.identity_hidden ? "\u0924\u0941\u092E\u091A\u0940 \u0913\u0933\u0916 \u092A\u0942\u0930\u094D\u0923\u092A\u0923\u0947 \u0917\u0941\u092A\u094D\u0924 \u0920\u0947\u0935\u0932\u0940 \u0906\u0939\u0947." : ""}` : draft.language === "hi" ? status === "auto_resolved" ? `\u0906\u092A\u0915\u0940 \u0936\u093F\u0915\u093E\u092F\u0924 ${refNumber} (${department.department_name}) \u0926\u0930\u094D\u091C \u0915\u0930 \u0932\u0940 \u0917\u0908 \u0939\u0948 \u0914\u0930 \u0915\u093E\u0930\u094D\u092F \u0906\u0926\u0947\u0936 \u0938\u0902\u092C\u0902\u0927\u093F\u0924 \u091F\u0940\u092E \u0915\u094B \u092D\u0947\u091C \u0926\u093F\u092F\u093E \u0917\u092F\u093E \u0939\u0948\u0964 \u092E\u0930\u092E\u094D\u092E\u0924 \u0928 \u0939\u094B\u0928\u0947 \u092A\u0930 \u0906\u092A \u0907\u0938\u0947 \u0926\u094B\u092C\u093E\u0930\u093E \u0916\u094B\u0932 \u0938\u0915\u0924\u0947 \u0939\u0948\u0902\u0964` : `\u0906\u092A\u0915\u0940 \u0936\u093F\u0915\u093E\u092F\u0924 ${refNumber} ${department.department_name} \u0915\u094B \u0935\u0930\u093F\u0937\u094D\u0920 \u0905\u0927\u093F\u0915\u093E\u0930\u0940 \u0915\u0940 \u0938\u092E\u0940\u0915\u094D\u0937\u093E \u0915\u0947 \u0932\u093F\u090F \u092D\u0947\u091C\u0940 \u0917\u0908 \u0939\u0948\u0964 ${policyGate.identity_hidden ? "\u0906\u092A\u0915\u0940 \u092A\u0939\u091A\u093E\u0928 \u092A\u0942\u0930\u0940 \u0924\u0930\u0939 \u0917\u094B\u092A\u0928\u0940\u092F \u0930\u0916\u0940 \u0917\u0908 \u0939\u0948\u0964" : ""}` : status === "auto_resolved" ? `Grievance ${refNumber} has been dispatched to ${department.department_name} (work order sent \u2014 awaiting repair confirmation). Use your tracking code anytime to confirm or reopen.` : `Grievance ${refNumber} has been routed to ${department.department_name} (${status === "human_review_hold" ? "under officer review" : status.replace(/_/g, " ")}). Expected response: ${category.sla_days} day(s).`;
     const waNotification = {
       notification_id: `NTF-WA-${this.db.sequence}`,
       ticket_ref: refNumber,
@@ -2885,10 +3125,21 @@ var GrievanceStore = class {
       spans
     };
     this.db.traces.unshift(trace);
-    return { ticket, trace };
+    return { ticket, trace, trackingCode };
   }
   getTicket(refNumber) {
     return this.db.tickets.find((t) => t.ref_number.toLowerCase() === refNumber.trim().toLowerCase());
+  }
+  verifyCitizenOwnership(refNumber, trackingCode) {
+    const ticket = this.getTicket(refNumber);
+    if (!ticket) return null;
+    if (!verifyTrackingCode(trackingCode, ticket.citizen_access_hash)) return null;
+    return ticket;
+  }
+  trackCitizenTicket(refNumber, trackingCode) {
+    const ticket = this.verifyCitizenOwnership(refNumber, trackingCode);
+    if (!ticket) return null;
+    return this.toCitizenTicketView(ticket);
   }
   recordOfficerOrCitizenAction(params) {
     const ticket = this.getTicket(params.refNumber);
@@ -3002,9 +3253,30 @@ var GrievanceStore = class {
       total_talukas: TALUKAS.length
     };
   }
+  getPublicBootstrap() {
+    return {
+      categories: this.categories.map((c) => ({
+        category_id: c.category_id,
+        category_name: c.category_name,
+        subcategory: c.subcategory,
+        is_sensitive: c.is_sensitive,
+        identity_hidden: c.identity_hidden,
+        sla_days: c.sla_days
+      })),
+      departments: this.departments.map((d) => ({
+        department_id: d.department_id,
+        department_name: d.department_name,
+        talukas_covered: d.talukas_covered
+      })),
+      talukas: TALUKAS,
+      demo_scenarios: DEMO_SCENARIOS,
+      gemini_configured: isGeminiConfigured(),
+      officer_auth: this.getOfficerAuthStatus()
+    };
+  }
   getAppState() {
     return {
-      tickets: this.db.tickets,
+      tickets: this.db.tickets.map((t) => this.sanitizeTicketForOfficer(t)),
       incident_groups: this.db.incident_groups,
       audit_logs: this.db.audit_logs,
       traces: this.db.traces,
@@ -3021,23 +3293,67 @@ var GrievanceStore = class {
     };
   }
   async resetDemoState() {
+    const preservedAuth = this.db.officer_auth ?? null;
     if (this.pgDb) {
       this.seedDemoRecords();
+      this.db.officer_auth = preservedAuth;
       await this.persist({ replaceAll: true });
       return this.getAppState();
     }
-    if (fs.existsSync(DB_FILE)) {
-      fs.unlinkSync(DB_FILE);
-    }
-    this.db = this.loadOrSeedJsonDatabase();
+    this.seedDemoRecords();
+    this.db.officer_auth = preservedAuth;
+    fs.writeFileSync(DB_FILE, JSON.stringify(this.db, null, 2), "utf-8");
     return this.getAppState();
   }
 };
 
 // server.ts
 var app = express();
+app.set("trust proxy", 1);
 var PORT = Number(process.env.PORT || 3e3);
 var store = new GrievanceStore();
+function createRateLimiter(options) {
+  const buckets = /* @__PURE__ */ new Map();
+  return (req, res, next) => {
+    const now = Date.now();
+    const cutoff = now - options.windowMs;
+    const ip = req.ip || req.socket.remoteAddress || "unknown";
+    if (buckets.size > 2e3) {
+      for (const [k, b] of buckets.entries()) {
+        b.timestamps = b.timestamps.filter((ts) => ts > cutoff);
+        if (b.timestamps.length === 0) buckets.delete(k);
+      }
+    }
+    const bucket = buckets.get(ip) ?? { timestamps: [] };
+    bucket.timestamps = bucket.timestamps.filter((ts) => ts > cutoff);
+    if (bucket.timestamps.length >= options.max) {
+      const oldest = bucket.timestamps[0];
+      const retryAfterSec = Math.max(1, Math.ceil((oldest + options.windowMs - now) / 1e3));
+      res.setHeader("Retry-After", String(retryAfterSec));
+      res.status(429).json({
+        error: `Too many requests for ${options.label}. Please wait ${retryAfterSec}s and try again.`
+      });
+      return;
+    }
+    bucket.timestamps.push(now);
+    buckets.set(ip, bucket);
+    next();
+  };
+}
+var intakeLimiter = createRateLimiter({ windowMs: 6e4, max: 12, label: "complaint analysis" });
+var transcribeLimiter = createRateLimiter({ windowMs: 6e4, max: 12, label: "voice transcription" });
+var confirmLimiter = createRateLimiter({ windowMs: 6e4, max: 10, label: "complaint submission" });
+var trackLimiter = createRateLimiter({ windowMs: 6e4, max: 20, label: "complaint tracking" });
+var authLimiter = createRateLimiter({ windowMs: 15 * 6e4, max: 10, label: "officer sign-in" });
+function requireOfficerAuth(req, res, next) {
+  const session = verifyOfficerSession(req.headers.authorization);
+  if (!session) {
+    res.status(401).json({ error: "Officer sign-in required." });
+    return;
+  }
+  res.locals.officerEmail = session.email;
+  next();
+}
 var CORS_ALLOWED_ORIGINS = new Set(
   (process.env.CORS_ALLOWED_ORIGINS ?? "").split(",").map((s) => s.trim().replace(/\/$/, "")).filter(Boolean)
 );
@@ -3090,11 +3406,11 @@ var ConfirmDraftSchema = z.object({
     raw_text: z.string().min(3),
     transcript: z.string().optional(),
     input_mode: z.enum(["text", "voice"]),
-    category_id: z.string().min(1),
-    category_name: z.string().min(1),
-    subcategory: z.string().min(1),
+    category_id: z.string(),
+    category_name: z.string(),
+    subcategory: z.string(),
     description: z.string().min(3),
-    taluka: z.string().min(1),
+    taluka: z.string(),
     locality: z.string().min(1),
     urgency: z.enum(["low", "medium", "high", "critical"]),
     sentiment: z.enum(["calm", "frustrated", "urgent", "distressed"]),
@@ -3103,13 +3419,28 @@ var ConfirmDraftSchema = z.object({
     follow_up_question: z.string().optional(),
     ai_summary: z.string().min(1),
     citizen_name: z.string().optional(),
-    citizen_contact: z.string().optional()
+    citizen_contact: z.string().optional(),
+    category_unknown: z.boolean().optional(),
+    taluka_unknown: z.boolean().optional()
   })
 });
 var CitizenActionSchema = z.object({
   action: z.enum(["confirm", "dispute"]),
+  tracking_code: z.string().min(4).max(64),
   reason: z.string().max(1e3).optional(),
   citizenName: z.string().max(120).optional()
+});
+var TrackTicketSchema = z.object({
+  ref_number: z.string().min(3).max(64),
+  tracking_code: z.string().min(4).max(64)
+});
+var OfficerLoginSchema = z.object({
+  email: z.string().email().max(160),
+  password: z.string().min(1).max(200)
+});
+var OfficerSetupSchema = z.object({
+  email: z.string().email().max(160),
+  password: z.string().min(8).max(200)
 });
 var OfficerActionSchema = z.object({
   action: z.enum(["in_progress", "resolve", "escalate", "reopen"]),
@@ -3117,19 +3448,85 @@ var OfficerActionSchema = z.object({
   officerName: z.string().max(120).optional()
 });
 app.get("/api/health", (_req, res) => {
+  const database = store.getStorageBackend();
   const databaseError = store.getStorageError();
+  const isProdJsonFallback = process.env.NODE_ENV === "production" && database === "json_file";
   res.json({
     ok: true,
-    database: store.getStorageBackend(),
+    database,
     ...databaseError ? { database_error: databaseError } : {},
+    ...isProdJsonFallback ? {
+      warning: "Running in production with local JSON storage. Attach PostgreSQL via DATABASE_URL so tickets persist across restarts and redeploys."
+    } : {},
     gemini_configured: isGeminiConfigured(),
-    historical_records: store.history.length
+    historical_records: store.history.length,
+    officer_auth: store.getOfficerAuthStatus()
   });
 });
-app.get("/api/state", (_req, res) => {
+app.get("/api/public/bootstrap", (_req, res) => {
+  res.json(store.getPublicBootstrap());
+});
+app.post("/api/auth/setup-officer", authLimiter, async (req, res) => {
+  const parsed = OfficerSetupSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "Enter a valid email and a password of at least 8 characters." });
+    return;
+  }
+  try {
+    const claimed = await store.claimInitialOfficerAuth(parsed.data.email, parsed.data.password);
+    const session = createOfficerSession(claimed.email);
+    res.status(201).json({
+      token: session.token,
+      expires_at: session.expiresAt,
+      email: claimed.email,
+      officer_auth: store.getOfficerAuthStatus()
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Could not set up officer account.";
+    const status = /already/i.test(message) ? 409 : 400;
+    res.status(status).json({ error: message });
+  }
+});
+app.post("/api/auth/login", authLimiter, (req, res) => {
+  const parsed = OfficerLoginSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "Enter a valid email and password." });
+    return;
+  }
+  const authStatus = store.getOfficerAuthStatus();
+  if (authStatus.needs_setup) {
+    res.status(409).json({
+      error: "No officer account has been configured yet. Complete first-time setup first.",
+      needs_setup: true
+    });
+    return;
+  }
+  const result = store.verifyOfficerLogin(parsed.data.email, parsed.data.password);
+  if (!result.ok || !result.email) {
+    res.status(401).json({ error: "Invalid officer email or password." });
+    return;
+  }
+  const session = createOfficerSession(result.email);
+  res.json({
+    token: session.token,
+    expires_at: session.expiresAt,
+    email: result.email
+  });
+});
+app.post("/api/auth/logout", (req, res) => {
+  revokeOfficerSession(req.headers.authorization);
+  res.json({ ok: true });
+});
+app.get("/api/auth/me", requireOfficerAuth, (_req, res) => {
+  res.json({
+    authenticated: true,
+    email: res.locals.officerEmail
+  });
+});
+app.get("/api/state", requireOfficerAuth, (_req, res) => {
   res.json(store.getAppState());
 });
-app.get("/api/history", (req, res) => {
+app.get("/api/history", requireOfficerAuth, (req, res) => {
   const search = String(req.query.search ?? "").trim().toLowerCase();
   const category = String(req.query.category ?? "").trim();
   const taluka = String(req.query.taluka ?? "").trim();
@@ -3155,7 +3552,15 @@ app.get("/api/history", (req, res) => {
   });
 });
 app.get("/api/datasets/:name", (req, res) => {
-  const result = store.getCsvContent(req.params.name);
+  const requested = req.params.name;
+  if (requested === "history" || requested === "mock_grievance_history.csv") {
+    const session = verifyOfficerSession(req.headers.authorization);
+    if (!session) {
+      res.status(401).json({ error: "Officer sign-in required to download historical case records." });
+      return;
+    }
+  }
+  const result = store.getCsvContent(requested);
   if (!result) {
     res.status(404).json({ error: "Dataset not found." });
     return;
@@ -3164,7 +3569,7 @@ app.get("/api/datasets/:name", (req, res) => {
   res.setHeader("Content-Disposition", `attachment; filename="${result.filename}"`);
   res.send(result.content);
 });
-app.post("/api/intake/draft", async (req, res) => {
+app.post("/api/intake/draft", intakeLimiter, async (req, res) => {
   const parsed = IntakeSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: "Invalid intake request payload.", details: parsed.error.flatten() });
@@ -3199,7 +3604,7 @@ app.post("/api/intake/draft", async (req, res) => {
     res.status(502).json({ error: message });
   }
 });
-app.post("/api/intake/transcribe", async (req, res) => {
+app.post("/api/intake/transcribe", transcribeLimiter, async (req, res) => {
   const TranscribeSchema = z.object({
     audioBase64: z.string().min(10).max(1e7),
     audioMimeType: z.string().min(3).max(120),
@@ -3230,7 +3635,22 @@ app.post("/api/intake/transcribe", async (req, res) => {
     res.status(502).json({ error: message });
   }
 });
-app.post("/api/tickets/confirm", async (req, res) => {
+app.post("/api/tickets/track", trackLimiter, (req, res) => {
+  const parsed = TrackTicketSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "Enter both your reference number and private tracking code." });
+    return;
+  }
+  const view = store.trackCitizenTicket(parsed.data.ref_number, parsed.data.tracking_code);
+  if (!view) {
+    res.status(404).json({
+      error: "No matching complaint found for that reference number and tracking code."
+    });
+    return;
+  }
+  res.json({ ticket: view });
+});
+app.post("/api/tickets/confirm", confirmLimiter, async (req, res) => {
   const parsed = ConfirmDraftSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: "Invalid draft payload.", details: parsed.error.flatten() });
@@ -3244,16 +3664,15 @@ app.post("/api/tickets/confirm", async (req, res) => {
   const cat = store.categories.find((c) => c.category_id === draft.category_id) ?? store.categories[0];
   const dept = store.departments.find((d) => d.department_id === cat.department_id) ?? store.departments[0];
   const intakeModel = isGeminiConfigured() ? draft.input_mode === "voice" ? "gemini-helium" : "gemini-3.5-flash-lite" : "deterministic-policy";
-  const { ticket, trace, ackMessage } = await store.insertTicketFromDraft(draft, {
+  const { ticket, trace, ackMessage, trackingCode } = await store.insertTicketFromDraft(draft, {
     embedding,
     modelName: intakeModel,
     deferLangfuseSync: true
   });
   res.status(201).json({
-    ticket,
-    trace,
-    ack_message: ackMessage,
-    state: store.getAppState()
+    ticket: store.toCitizenTicketView(ticket),
+    tracking_code: trackingCode,
+    ack_message: ackMessage
   });
   const bgTasks = [
     store.syncTraceToLangfuse(trace.trace_id).catch((err) => {
@@ -3281,7 +3700,7 @@ app.post("/api/tickets/confirm", async (req, res) => {
   }
   void Promise.allSettled(bgTasks);
 });
-app.get("/api/tickets/:ref", (req, res) => {
+app.get("/api/tickets/:ref", requireOfficerAuth, (req, res) => {
   const ticket = store.getTicket(req.params.ref);
   if (!ticket) {
     res.status(404).json({ error: `No grievance found with reference ${req.params.ref}.` });
@@ -3289,21 +3708,23 @@ app.get("/api/tickets/:ref", (req, res) => {
   }
   const state = store.getAppState();
   res.json({
-    ticket,
+    ticket: store.sanitizeTicketForOfficer(ticket),
     trace: state.traces.find((t) => t.trace_id === ticket.trace_id) ?? null,
     audits: state.audit_logs.filter((a) => a.ticket_ref === ticket.ref_number),
     notifications: state.notifications.filter((n) => n.ticket_ref === ticket.ref_number)
   });
 });
-app.post("/api/tickets/:ref/citizen-action", async (req, res) => {
+app.post("/api/tickets/:ref/citizen-action", trackLimiter, async (req, res) => {
   const parsed = CitizenActionSchema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(400).json({ error: "Invalid citizen action payload." });
+    res.status(400).json({ error: "Invalid citizen action payload. Include your private tracking code." });
     return;
   }
-  const ticket = store.getTicket(req.params.ref);
+  const ticket = store.verifyCitizenOwnership(req.params.ref, parsed.data.tracking_code);
   if (!ticket) {
-    res.status(404).json({ error: `Ticket ${req.params.ref} not found.` });
+    res.status(403).json({
+      error: "Invalid reference number or private tracking code."
+    });
     return;
   }
   const transition = transitionTicketStatus({
@@ -3328,14 +3749,14 @@ app.post("/api/tickets/:ref/citizen-action", async (req, res) => {
       isConfirm: parsed.data.action === "confirm"
     });
     await store.flushPendingSaves();
-    res.json({ ticket: updated, state: store.getAppState() });
+    res.json({ ticket: store.toCitizenTicketView(updated) });
   } catch (err) {
     const message = err instanceof Error ? err.message : "Failed to persist citizen action.";
     console.error("[POST /api/tickets/:ref/citizen-action]", message);
     res.status(500).json({ error: "Failed to save ticket update to database." });
   }
 });
-app.post("/api/tickets/:ref/officer-action", async (req, res) => {
+app.post("/api/tickets/:ref/officer-action", requireOfficerAuth, async (req, res) => {
   const parsed = OfficerActionSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: "Invalid officer action payload." });
@@ -3360,20 +3781,20 @@ app.post("/api/tickets/:ref/officer-action", async (req, res) => {
     const updated = store.recordOfficerOrCitizenAction({
       refNumber: ticket.ref_number,
       actor: "HUMAN_OFFICER",
-      actorName: parsed.data.officerName || ticket.assigned_officer,
+      actorName: parsed.data.officerName || res.locals.officerEmail || ticket.assigned_officer,
       nextStatus: transition.nextStatus,
       summary: transition.summary,
       note: parsed.data.note
     });
     await store.flushPendingSaves();
-    res.json({ ticket: updated, state: store.getAppState() });
+    res.json({ ticket: store.sanitizeTicketForOfficer(updated), state: store.getAppState() });
   } catch (err) {
     const message = err instanceof Error ? err.message : "Failed to persist officer action.";
     console.error("[POST /api/tickets/:ref/officer-action]", message);
     res.status(500).json({ error: "Failed to save officer action to database." });
   }
 });
-app.post("/api/traces/:traceId/sync-langfuse", async (req, res) => {
+app.post("/api/traces/:traceId/sync-langfuse", requireOfficerAuth, async (req, res) => {
   try {
     const trace = await store.syncTraceToLangfuse(req.params.traceId);
     res.json({ trace, state: store.getAppState() });
@@ -3383,7 +3804,7 @@ app.post("/api/traces/:traceId/sync-langfuse", async (req, res) => {
     res.status(status).json({ error: message });
   }
 });
-app.post("/api/reset-demo", async (_req, res) => {
+app.post("/api/reset-demo", requireOfficerAuth, async (_req, res) => {
   try {
     res.json(await store.resetDemoState());
   } catch (err) {

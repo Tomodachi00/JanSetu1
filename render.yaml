@@ -36,3 +36,7 @@ services:
         sync: false
       - key: ALLOW_VERCEL_PREVIEWS
         value: "false"
+      - key: OFFICER_ADMIN_EMAIL
+        sync: false
+      - key: OFFICER_ADMIN_PASSWORD
+        sync: false
