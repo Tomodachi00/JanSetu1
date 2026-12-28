@@ -1,7 +1,7 @@
 import { Download, Search } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import type { Department, GrievanceCategory, HistoricalGrievance } from '../core/types';
-import { fetchHistoryPage } from '../utils/api';
+import { apiUrl, fetchHistoryPage } from '../utils/api';
 
 interface MasterDataViewProps {
   categories: GrievanceCategory[];
@@ -122,7 +122,7 @@ export function MasterDataView({
         </div>
         <div className="flex flex-wrap gap-2">
           <a
-            href="/api/datasets/categories"
+            href={apiUrl('/api/datasets/categories')}
             download="grievance_category_master.csv"
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
           >
@@ -130,7 +130,7 @@ export function MasterDataView({
             <span>Categories CSV</span>
           </a>
           <a
-            href="/api/datasets/departments"
+            href={apiUrl('/api/datasets/departments')}
             download="department_directory.csv"
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
           >
@@ -138,7 +138,7 @@ export function MasterDataView({
             <span>Departments CSV</span>
           </a>
           <a
-            href="/api/datasets/history"
+            href={apiUrl('/api/datasets/history')}
             download="mock_grievance_history.csv"
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
           >

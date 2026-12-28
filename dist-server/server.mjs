@@ -2895,6 +2895,42 @@ var GrievanceStore = class {
 var app = express();
 var PORT = Number(process.env.PORT || 3e3);
 var store = new GrievanceStore();
+var CORS_ALLOWED_ORIGINS = new Set(
+  (process.env.CORS_ALLOWED_ORIGINS ?? "").split(",").map((s) => s.trim().replace(/\/$/, "")).filter(Boolean)
+);
+var ALLOW_VERCEL_PREVIEWS = (process.env.ALLOW_VERCEL_PREVIEWS ?? "").trim().toLowerCase() === "true";
+function isAllowedCorsOrigin(origin) {
+  const normalized = origin.trim().replace(/\/$/, "");
+  if (CORS_ALLOWED_ORIGINS.has(normalized)) return true;
+  if (ALLOW_VERCEL_PREVIEWS) {
+    try {
+      const parsed = new URL(normalized);
+      return parsed.protocol === "https:" && parsed.hostname.endsWith(".vercel.app");
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+app.use("/api", (req, res, next) => {
+  const origin = req.headers.origin;
+  res.setHeader("Vary", "Origin");
+  if (typeof origin === "string" && isAllowedCorsOrigin(origin)) {
+    res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type,Authorization");
+    res.setHeader("Access-Control-Max-Age", "86400");
+  }
+  if (req.method === "OPTIONS") {
+    if (typeof origin === "string" && !isAllowedCorsOrigin(origin)) {
+      res.status(403).end();
+      return;
+    }
+    res.status(204).end();
+    return;
+  }
+  next();
+});
 app.use(express.json({ limit: "12mb" }));
 var IntakeSchema = z.object({
   text: z.string().max(4e3).optional(),

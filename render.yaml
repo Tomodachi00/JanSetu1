@@ -32,3 +32,7 @@ services:
         sync: false
       - key: LANGFUSE_PROJECT_ID
         sync: false
+      - key: CORS_ALLOWED_ORIGINS
+        sync: false
+      - key: ALLOW_VERCEL_PREVIEWS
+        value: "false"

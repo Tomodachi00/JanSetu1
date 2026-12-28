@@ -49,3 +49,18 @@ This repository includes a `render.yaml` Blueprint that provisions both a manage
 
 > **Note:** Render's free PostgreSQL tier expires after 30 days unless upgraded to a paid plan.
 
+## Split Deployment: Frontend on Vercel + Backend on Render (Instant Loading Card)
+
+To show the branded JanSetu loading preview immediately with zero Render "waking up" page:
+
+1. Deploy the backend on Render as above and copy its URL (for example, `https://jansetu-web.onrender.com`).
+2. Import the same GitHub repository into **Vercel** (`vercel.json` is already configured for Vite).
+3. In Vercel **Project Settings → Environment Variables**, add:
+   - `VITE_API_BASE_URL` = `https://<your-render-service>.onrender.com` (no trailing slash)
+4. Deploy Vercel and copy your Vercel URL (for example, `https://jansetu.vercel.app`).
+5. In Render **Environment**, set:
+   - `CORS_ALLOWED_ORIGINS` = `https://<your-vercel-app>.vercel.app` (comma-separated if adding custom domains)
+   - Optionally set `ALLOW_VERCEL_PREVIEWS` = `true` to allow `https://*.vercel.app` preview deployments.
+6. Redeploy/restart Render. Visitors now see the JanSetu preview card instantaneously from Vercel's CDN while the app automatically retries and wakes the Render backend in the background.
+
+

@@ -7,6 +7,23 @@ import type {
   Ticket,
 } from '../core/types';
 
+export const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').trim().replace(/\/$/, '');
+
+export function apiUrl(path: string): string {
+  const normalized = path.startsWith('/') ? path : `/${path}`;
+  return API_BASE_URL ? `${API_BASE_URL}${normalized}` : normalized;
+}
+
+export class ApiError extends Error {
+  public readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
 async function handleJson<T>(res: Response): Promise<T> {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -14,13 +31,13 @@ async function handleJson<T>(res: Response): Promise<T> {
       typeof data?.error === 'string'
         ? data.error
         : `Request failed with status ${res.status}`;
-    throw new Error(msg);
+    throw new ApiError(msg, res.status);
   }
   return data as T;
 }
 
-export async function fetchAppState(): Promise<AppStatePayload> {
-  const res = await fetch('/api/state');
+export async function fetchAppState(signal?: AbortSignal): Promise<AppStatePayload> {
+  const res = await fetch(apiUrl('/api/state'), { signal });
   return handleJson<AppStatePayload>(res);
 }
 
@@ -32,7 +49,7 @@ export async function submitIntakeDraft(payload: {
   citizenName?: string;
   citizenContact?: string;
 }): Promise<{ draft: DraftComplaint; model: string; latencyMs: number }> {
-  const res = await fetch('/api/intake/draft', {
+  const res = await fetch(apiUrl('/api/intake/draft'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -46,7 +63,7 @@ export async function confirmGrievanceDraft(draft: DraftComplaint): Promise<{
   ack_message?: string;
   state: AppStatePayload;
 }> {
-  const res = await fetch('/api/tickets/confirm', {
+  const res = await fetch(apiUrl('/api/tickets/confirm'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ draft }),
@@ -60,15 +77,18 @@ export async function submitCitizenAction(params: {
   reason?: string;
   citizenName?: string;
 }): Promise<{ ticket: Ticket; state: AppStatePayload }> {
-  const res = await fetch(`/api/tickets/${encodeURIComponent(params.refNumber)}/citizen-action`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      action: params.action,
-      reason: params.reason,
-      citizenName: params.citizenName,
-    }),
-  });
+  const res = await fetch(
+    apiUrl(`/api/tickets/${encodeURIComponent(params.refNumber)}/citizen-action`),
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: params.action,
+        reason: params.reason,
+        citizenName: params.citizenName,
+      }),
+    },
+  );
   return handleJson(res);
 }
 
@@ -78,15 +98,18 @@ export async function submitOfficerAction(params: {
   note?: string;
   officerName?: string;
 }): Promise<{ ticket: Ticket; state: AppStatePayload }> {
-  const res = await fetch(`/api/tickets/${encodeURIComponent(params.refNumber)}/officer-action`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      action: params.action,
-      note: params.note,
-      officerName: params.officerName,
-    }),
-  });
+  const res = await fetch(
+    apiUrl(`/api/tickets/${encodeURIComponent(params.refNumber)}/officer-action`),
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: params.action,
+        note: params.note,
+        officerName: params.officerName,
+      }),
+    },
+  );
   return handleJson(res);
 }
 
@@ -103,12 +126,12 @@ export async function fetchHistoryPage(params: {
   if (params.taluka) qs.set('taluka', params.taluka);
   if (params.limit) qs.set('limit', String(params.limit));
   if (params.offset) qs.set('offset', String(params.offset));
-  const res = await fetch(`/api/history?${qs.toString()}`);
+  const res = await fetch(apiUrl(`/api/history?${qs.toString()}`));
   return handleJson(res);
 }
 
 export async function resetDemoState(): Promise<AppStatePayload> {
-  const res = await fetch('/api/reset-demo', { method: 'POST' });
+  const res = await fetch(apiUrl('/api/reset-demo'), { method: 'POST' });
   return handleJson(res);
 }
 
@@ -116,7 +139,7 @@ export async function syncTraceToLangfuse(traceId: string): Promise<{
   trace: PipelineTrace;
   state: AppStatePayload;
 }> {
-  const res = await fetch(`/api/traces/${encodeURIComponent(traceId)}/sync-langfuse`, {
+  const res = await fetch(apiUrl(`/api/traces/${encodeURIComponent(traceId)}/sync-langfuse`), {
     method: 'POST',
   });
   return handleJson(res);

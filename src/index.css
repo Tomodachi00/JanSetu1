@@ -26,6 +26,19 @@
   text-wrap: balance;
 }
 
+@keyframes js-boot-slide {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(280%);
+  }
+}
+
+.animate-boot-slide {
+  animation: js-boot-slide 1.5s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;
