@@ -10,6 +10,7 @@ import {
   generateEmbeddingVector,
   isGeminiConfigured,
   runIntakeAgent,
+  transcribeVoiceAudio,
 } from './server/gemini';
 import { GrievanceStore } from './server/store';
 
@@ -210,6 +211,38 @@ app.post('/api/intake/draft', async (req, res) => {
   }
 });
 
+app.post('/api/intake/transcribe', async (req, res) => {
+  const TranscribeSchema = z.object({
+    audioBase64: z.string().min(10).max(10_000_000),
+    audioMimeType: z.string().min(3).max(120),
+    preferredLanguage: z.enum(['en', 'hi', 'mr']).optional(),
+  });
+  const parsed = TranscribeSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid voice recording payload.' });
+    return;
+  }
+  if (!isGeminiConfigured()) {
+    res.status(503).json({
+      error: 'GEMINI_API_KEY is not configured for server-side voice transcription.',
+      code: 'GEMINI_NOT_CONFIGURED',
+    });
+    return;
+  }
+  try {
+    const result = await transcribeVoiceAudio({
+      audioBase64: parsed.data.audioBase64,
+      audioMimeType: parsed.data.audioMimeType,
+      preferredLanguage: parsed.data.preferredLanguage as SupportedLanguage | undefined,
+    });
+    res.json(result);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Failed to transcribe voice note.';
+    console.error('[POST /api/intake/transcribe]', message);
+    res.status(502).json({ error: message });
+  }
+});
+
 app.post('/api/tickets/confirm', async (req, res) => {
   const parsed = ConfirmDraftSchema.safeParse(req.body);
   if (!parsed.success) {
@@ -219,25 +252,43 @@ app.post('/api/tickets/confirm', async (req, res) => {
 
   const draft = parsed.data.draft as DraftComplaint;
 
-  // Generate real embedding for semantic duplicate clustering when Gemini is configured
+  // Bounded 2.5s embedding call so submission never stalls on upstream embedding latency
   const embedding = await generateEmbeddingVector(
     `${draft.raw_text} ${draft.description} ${draft.taluka} ${draft.locality}`,
+    2500,
   );
 
-  let customAckMessage: string | undefined;
   const cat = store.categories.find((c) => c.category_id === draft.category_id) ?? store.categories[0];
   const dept = store.departments.find((d) => d.department_id === cat.department_id) ?? store.departments[0];
+  const intakeModel = isGeminiConfigured()
+    ? draft.input_mode === 'voice'
+      ? 'gemini-helium'
+      : 'gemini-3.5-flash-lite'
+    : 'deterministic-policy';
 
-  const { ticket, trace } = await store.insertTicketFromDraft(draft, {
+  const { ticket, trace, ackMessage } = await store.insertTicketFromDraft(draft, {
     embedding,
-    modelName: isGeminiConfigured() ? 'gemini-helium' : 'deterministic-policy',
-    customAckMessage,
+    modelName: intakeModel,
+    deferLangfuseSync: true,
   });
 
-  // Optional fast acknowledgment generation via gemini-3.5-flash-lite
+  // Return immediately with instant localized acknowledgment while Langfuse & optional AI ack finish in background
+  res.status(201).json({
+    ticket,
+    trace,
+    ack_message: ackMessage,
+    state: store.getAppState(),
+  });
+
+  const bgTasks: Array<Promise<unknown>> = [
+    store.syncTraceToLangfuse(trace.trace_id).catch((err) => {
+      console.warn('[Langfuse background sync]', err instanceof Error ? err.message : err);
+    }),
+  ];
+
   if (isGeminiConfigured()) {
-    try {
-      const ack = await generateCitizenAckMessage({
+    bgTasks.push(
+      generateCitizenAckMessage({
         language: ticket.language,
         refNumber: ticket.ref_number,
         departmentName: dept.department_name,
@@ -246,20 +297,18 @@ app.post('/api/tickets/confirm', async (req, res) => {
         isSensitive: ticket.is_sensitive,
         identityHidden: ticket.identity_hidden,
         ragEvidence: ticket.rag_evidence,
-      });
-      customAckMessage = ack.message;
-      await store.updateNotificationMessage(ticket.ref_number, 'whatsapp', ack.message);
-    } catch (err) {
-      console.warn('[gemini-3.5-flash-lite] Ack skipped:', err instanceof Error ? err.message : err);
-    }
+      })
+        .then((ack) => store.updateNotificationMessage(ticket.ref_number, 'whatsapp', ack.message))
+        .catch((err) => {
+          console.warn(
+            '[gemini-3.5-flash-lite] Background ack skipped:',
+            err instanceof Error ? err.message : err,
+          );
+        }),
+    );
   }
 
-  res.status(201).json({
-    ticket,
-    trace,
-    ack_message: customAckMessage,
-    state: store.getAppState(),
-  });
+  void Promise.allSettled(bgTasks);
 });
 
 app.get('/api/tickets/:ref', (req, res) => {

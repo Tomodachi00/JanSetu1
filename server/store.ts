@@ -179,13 +179,28 @@ export class GrievanceStore {
     return null;
   }
 
-  private persist(options?: { replaceAll?: boolean }): Promise<void> {
+  private persist(options?: {
+    replaceAll?: boolean;
+    delta?: {
+      includeMeta?: boolean;
+      ticketRefs?: string[];
+      incidentIds?: string[];
+      auditIds?: string[];
+      traceIds?: string[];
+      webhookIds?: string[];
+      notificationIds?: string[];
+    };
+  }): Promise<void> {
     const snapshot = JSON.parse(JSON.stringify(this.db)) as DatabaseState;
     if (this.pgDb) {
       const pg = this.pgDb;
       const job = this.saveChain
         .catch(() => undefined)
-        .then(() => pg.saveState(snapshot, options));
+        .then(() =>
+          options?.delta && !options?.replaceAll
+            ? pg.saveDelta(snapshot, options.delta)
+            : pg.saveState(snapshot, { replaceAll: options?.replaceAll }),
+        );
       this.saveChain = job;
       return job;
     }
@@ -207,7 +222,7 @@ export class GrievanceStore {
     );
     if (target) {
       target.message = message;
-      await this.persist();
+      await this.persist({ delta: { notificationIds: [target.notification_id] } });
     }
   }
 
@@ -499,7 +514,7 @@ export class GrievanceStore {
       throw new Error(`Trace ${traceId} not found.`);
     }
     const result = await this.emitLangfuseTrace(trace);
-    await this.persist();
+    await this.persist({ delta: { traceIds: [trace.trace_id] } });
     if (!result.synced) {
       throw new Error(result.error || 'Langfuse trace sync failed.');
     }
@@ -716,18 +731,63 @@ export class GrievanceStore {
 
   public async insertTicketFromDraft(
     draft: DraftComplaint,
-    options?: { embedding?: number[]; modelName?: string; customAckMessage?: string },
-  ): Promise<{ ticket: Ticket; trace: PipelineTrace }> {
+    options?: {
+      embedding?: number[];
+      modelName?: string;
+      customAckMessage?: string;
+      deferLangfuseSync?: boolean;
+    },
+  ): Promise<{ ticket: Ticket; trace: PipelineTrace; ackMessage: string }> {
     const res = this.insertTicketFromDraftInternal(draft, {
       createdAtIso: new Date().toISOString(),
       elapsedHours: 0,
       embedding: options?.embedding,
-      modelName: options?.modelName ?? 'gemini-helium',
+      modelName: options?.modelName ?? 'gemini-3.5-flash-lite',
       customAckMessage: options?.customAckMessage,
     });
-    await this.emitLangfuseTrace(res.trace);
-    await this.persist();
-    return res;
+    if (!options?.deferLangfuseSync) {
+      await this.emitLangfuseTrace(res.trace);
+    }
+    const waNotification = this.db.notifications.find(
+      (n) => n.ticket_ref === res.ticket.ref_number && n.channel === 'whatsapp',
+    );
+    const emailNotification = this.db.notifications.find(
+      (n) => n.ticket_ref === res.ticket.ref_number && n.channel === 'email',
+    );
+    const latestAudit = this.db.audit_logs.find((a) => a.ticket_ref === res.ticket.ref_number);
+    const latestWebhook = this.db.webhooks.find((w) => w.ticket_ref === res.ticket.ref_number);
+    const ticketRefs = [res.ticket.ref_number];
+    const incidentIds: string[] = [];
+    if (res.ticket.root_incident_id) {
+      incidentIds.push(res.ticket.root_incident_id);
+      const grp = this.db.incident_groups.find(
+        (g) => g.incident_id === res.ticket.root_incident_id,
+      );
+      if (grp) {
+        for (const ref of grp.ticket_refs) {
+          if (!ticketRefs.includes(ref)) ticketRefs.push(ref);
+        }
+      }
+    }
+    await this.persist({
+      delta: {
+        includeMeta: true,
+        ticketRefs,
+        incidentIds,
+        auditIds: latestAudit ? [latestAudit.audit_id] : [],
+        traceIds: [res.trace.trace_id],
+        webhookIds: latestWebhook ? [latestWebhook.event_id] : [],
+        notificationIds: [
+          ...(waNotification ? [waNotification.notification_id] : []),
+          ...(emailNotification ? [emailNotification.notification_id] : []),
+        ],
+      },
+    });
+    return {
+      ticket: res.ticket,
+      trace: res.trace,
+      ackMessage: waNotification?.message ?? '',
+    };
   }
 
   private insertTicketFromDraftInternal(
@@ -1115,8 +1175,9 @@ export class GrievanceStore {
 
     const dept = this.departments.find((d) => d.department_id === ticket.department_id) ?? this.departments[0];
 
+    const auditId = `AUD-${Date.now().toString(36).toUpperCase()}`;
     this.db.audit_logs.unshift({
-      audit_id: `AUD-${Date.now().toString(36).toUpperCase()}`,
+      audit_id: auditId,
       ticket_ref: ticket.ref_number,
       actor: params.actor,
       actor_name: params.actorName,
@@ -1147,9 +1208,15 @@ export class GrievanceStore {
       });
     }
 
+    const webhookIds: string[] = [];
+    const notificationIds: string[] = [];
     if (params.isDispute || params.nextStatus === 'escalated' || params.nextStatus === 'resolved') {
+      const eventId = `WH-${Date.now().toString(36).toUpperCase()}`;
+      const notificationId = `NTF-${Date.now().toString(36).toUpperCase()}`;
+      webhookIds.push(eventId);
+      notificationIds.push(notificationId);
       this.db.webhooks.unshift({
-        event_id: `WH-${Date.now().toString(36).toUpperCase()}`,
+        event_id: eventId,
         ticket_ref: ticket.ref_number,
         department_id: dept.department_id,
         endpoint: dept.webhook_endpoint,
@@ -1164,7 +1231,7 @@ export class GrievanceStore {
         },
       });
       this.db.notifications.unshift({
-        notification_id: `NTF-${Date.now().toString(36).toUpperCase()}`,
+        notification_id: notificationId,
         ticket_ref: ticket.ref_number,
         channel: params.isDispute ? 'email' : 'whatsapp',
         recipient: params.isDispute ? dept.contact_email : ticket.citizen_contact_masked,
@@ -1177,7 +1244,15 @@ export class GrievanceStore {
       });
     }
 
-    this.persist();
+    void this.persist({
+      delta: {
+        ticketRefs: [ticket.ref_number],
+        auditIds: [auditId],
+        traceIds: trace ? [trace.trace_id] : [],
+        webhookIds,
+        notificationIds,
+      },
+    });
     return ticket;
   }
 

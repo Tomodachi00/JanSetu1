@@ -21,6 +21,7 @@ import {
   confirmGrievanceDraft,
   submitCitizenAction,
   submitIntakeDraft,
+  transcribeVoiceNote,
 } from '../utils/api';
 import {
   formatStatusLabel,
@@ -49,6 +50,44 @@ interface ChatEntry {
   language: SupportedLanguage;
   mode?: 'text' | 'voice';
   timestamp: string;
+}
+
+interface SpeechRecognitionResultLike {
+  isFinal: boolean;
+  0: { transcript: string };
+}
+
+interface SpeechRecognitionEventLike {
+  resultIndex: number;
+  results: ArrayLike<SpeechRecognitionResultLike>;
+}
+
+interface SpeechRecognitionLike {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  onresult: ((ev: SpeechRecognitionEventLike) => void) | null;
+  onerror: ((ev: { error?: string }) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+}
+
+type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
+
+function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
+  if (typeof window === 'undefined') return null;
+  const win = window as unknown as {
+    SpeechRecognition?: SpeechRecognitionCtor;
+    webkitSpeechRecognition?: SpeechRecognitionCtor;
+  };
+  return win.SpeechRecognition ?? win.webkitSpeechRecognition ?? null;
+}
+
+function speechLocale(lang: SupportedLanguage): string {
+  if (lang === 'mr') return 'mr-IN';
+  if (lang === 'hi') return 'hi-IN';
+  return 'en-IN';
 }
 
 export function CitizenPortal({
@@ -81,10 +120,17 @@ export function CitizenPortal({
   const [confirming, setConfirming] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
 
-  // Voice recording state
+  // Voice recording & live transcription state
   const [recording, setRecording] = useState(false);
+  const [transcribing, setTranscribing] = useState(false);
+  const [voiceMode, setVoiceMode] = useState<'live' | 'audio' | null>(null);
+  const [voiceTranscriptNotice, setVoiceTranscriptNotice] = useState('');
+  const [lastInputWasVoice, setLastInputWasVoice] = useState(false);
   const [recordSeconds, setRecordSeconds] = useState(0);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const speechRecRef = useRef<SpeechRecognitionLike | null>(null);
+  const voiceBaseTextRef = useRef('');
+  const voiceFinalRef = useRef('');
   const chunksRef = useRef<Blob[]>([]);
   const timerRef = useRef<number | null>(null);
 
@@ -105,6 +151,13 @@ export function CitizenPortal({
   useEffect(() => {
     return () => {
       if (timerRef.current) window.clearInterval(timerRef.current);
+      if (speechRecRef.current) {
+        try {
+          speechRecRef.current.stop();
+        } catch {
+          // Ignore already stopped recognition
+        }
+      }
       if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
         mediaRecorderRef.current.stop();
       }
@@ -131,13 +184,16 @@ export function CitizenPortal({
     lang?: SupportedLanguage;
     name?: string;
     contact?: string;
+    inputMode?: 'text' | 'voice';
   }) => {
     setErrorMsg('');
     setSubmittedTicket(null);
     setSubmittedAck('');
+    setVoiceTranscriptNotice('');
     setAnalyzing(true);
 
     const lang = opts.lang ?? preferredLanguage;
+    const mode = opts.inputMode ?? (opts.audioBase64 ? 'voice' : 'text');
     if (opts.text) {
       setChatHistory((prev) => [
         ...prev,
@@ -146,7 +202,7 @@ export function CitizenPortal({
           role: 'citizen',
           text: opts.text!,
           language: lang,
-          mode: 'text',
+          mode,
           timestamp: new Date().toISOString(),
         },
       ]);
@@ -174,8 +230,9 @@ export function CitizenPortal({
         citizenContact: opts.contact ?? citizenContact,
       });
 
-      setDraft(res.draft);
+      setDraft({ ...res.draft, input_mode: mode });
       setInputText('');
+      setLastInputWasVoice(false);
 
       const assistantReply = res.draft.follow_up_question
         ? `Draft ready (${res.draft.category_name} · ${res.draft.taluka}). ${res.draft.follow_up_question}`
@@ -211,12 +268,100 @@ export function CitizenPortal({
 
   const handleSubmitText = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!inputText.trim() || analyzing) return;
-    void runIntakeAnalysis({ text: inputText.trim() });
+    if (!inputText.trim() || analyzing || transcribing || recording) return;
+    void runIntakeAnalysis({
+      text: inputText.trim(),
+      inputMode: lastInputWasVoice ? 'voice' : 'text',
+    });
+  };
+
+  const stopTimer = () => {
+    if (timerRef.current) {
+      window.clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
+  };
+
+  const startTimer = () => {
+    stopTimer();
+    setRecordSeconds(0);
+    timerRef.current = window.setInterval(() => {
+      setRecordSeconds((s) => s + 1);
+    }, 1000);
   };
 
   const handleStartRecording = async () => {
     setErrorMsg('');
+    setVoiceTranscriptNotice('');
+
+    // Prefer live browser speech-to-text so spoken words appear immediately in the input box before analysis
+    const SpeechRecCtor = getSpeechRecognitionCtor();
+    if (SpeechRecCtor) {
+      try {
+        const recognition = new SpeechRecCtor();
+        recognition.lang = speechLocale(preferredLanguage);
+        recognition.continuous = true;
+        recognition.interimResults = true;
+        voiceBaseTextRef.current = inputText.trim();
+        voiceFinalRef.current = '';
+
+        recognition.onresult = (ev) => {
+          let interim = '';
+          let addedFinal = '';
+          for (let i = ev.resultIndex; i < ev.results.length; i += 1) {
+            const res = ev.results[i];
+            const chunk = res[0]?.transcript ?? '';
+            if (res.isFinal) {
+              addedFinal += `${chunk} `;
+            } else {
+              interim += chunk;
+            }
+          }
+          if (addedFinal) {
+            voiceFinalRef.current = `${voiceFinalRef.current}${addedFinal}`.replace(/\s+/g, ' ');
+          }
+          const combined = [voiceBaseTextRef.current, voiceFinalRef.current.trim(), interim.trim()]
+            .filter(Boolean)
+            .join(' ');
+          setInputText(combined);
+        };
+
+        recognition.onerror = (ev) => {
+          const code = ev.error ?? '';
+          if (code === 'not-allowed' || code === 'service-not-allowed') {
+            setErrorMsg('Microphone permission was denied. Allow microphone access or type your complaint.');
+          } else if (code !== 'no-speech' && code !== 'aborted') {
+            setErrorMsg(`Live speech recognition stopped (${code}). You can type or edit the text directly.`);
+          }
+        };
+
+        recognition.onend = () => {
+          stopTimer();
+          setRecording(false);
+          setVoiceMode(null);
+          setRecordSeconds(0);
+          speechRecRef.current = null;
+          if (voiceFinalRef.current.trim()) {
+            setLastInputWasVoice(true);
+            setVoiceTranscriptNotice('Voice captured in text above. Review or edit any word, then click Extract Draft.');
+          }
+        };
+
+        speechRecRef.current = recognition;
+        setVoiceMode('live');
+        setRecording(true);
+        startTimer();
+        recognition.start();
+        return;
+      } catch {
+        speechRecRef.current = null;
+        setVoiceMode(null);
+        setRecording(false);
+        stopTimer();
+        // Fall through to MediaRecorder + server transcription fallback
+      }
+    }
+
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
       setErrorMsg('Audio recording is not supported in this browser. Please type your complaint instead.');
       return;
@@ -239,11 +384,9 @@ export function CitizenPortal({
       };
       recorder.onstop = () => {
         stream.getTracks().forEach((t) => t.stop());
-        if (timerRef.current) {
-          window.clearInterval(timerRef.current);
-          timerRef.current = null;
-        }
+        stopTimer();
         setRecording(false);
+        setVoiceMode(null);
         setRecordSeconds(0);
 
         const mimeType = recorder.mimeType || 'audio/webm';
@@ -252,31 +395,58 @@ export function CitizenPortal({
           setErrorMsg('Recording was too short. Please record a brief voice complaint.');
           return;
         }
+        setTranscribing(true);
+        setVoiceTranscriptNotice('Converting your voice note to text so you can review it before analyzing…');
         const reader = new FileReader();
         reader.onloadend = () => {
           const dataUrl = String(reader.result ?? '');
           const base64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
-          void runIntakeAnalysis({
+          void transcribeVoiceNote({
             audioBase64: base64,
             audioMimeType: mimeType.split(';')[0],
-          });
+            preferredLanguage,
+          })
+            .then((res) => {
+              setInputText((prev) =>
+                [prev.trim(), res.transcript.trim()].filter(Boolean).join(' '),
+              );
+              setPreferredLanguage(res.language);
+              setLastInputWasVoice(true);
+              setVoiceTranscriptNotice(
+                'Voice converted to text above. Review or edit any word, then click Extract Draft.',
+              );
+            })
+            .catch((err) => {
+              setVoiceTranscriptNotice('');
+              setErrorMsg(
+                err instanceof Error ? err.message : 'Could not transcribe the voice recording.',
+              );
+            })
+            .finally(() => {
+              setTranscribing(false);
+            });
         };
         reader.readAsDataURL(blob);
       };
 
       mediaRecorderRef.current = recorder;
       recorder.start();
+      setVoiceMode('audio');
       setRecording(true);
-      setRecordSeconds(0);
-      timerRef.current = window.setInterval(() => {
-        setRecordSeconds((s) => s + 1);
-      }, 1000);
+      startTimer();
     } catch {
       setErrorMsg('Microphone permission was denied. Allow microphone access or type your complaint.');
     }
   };
 
   const handleStopRecording = () => {
+    if (speechRecRef.current) {
+      try {
+        speechRecRef.current.stop();
+      } catch {
+        // Ignore stop error
+      }
+    }
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
       mediaRecorderRef.current.stop();
     }
@@ -516,12 +686,36 @@ export function CitizenPortal({
             </div>
 
             <div>
-              <label htmlFor="complaint-input" className="sr-only">Describe your complaint</label>
+              <div className="mb-1 flex items-center justify-between gap-2">
+                <label htmlFor="complaint-input" className="text-xs font-medium text-slate-600">
+                  {recording && voiceMode === 'live'
+                    ? 'Listening — live voice transcript (editable after stopping)'
+                    : 'Complaint text (type or speak)'}
+                </label>
+                {inputText && !recording && !transcribing && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setInputText('');
+                      setLastInputWasVoice(false);
+                      setVoiceTranscriptNotice('');
+                    }}
+                    className="text-xs text-slate-500 hover:text-slate-800"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
               <textarea
                 id="complaint-input"
                 rows={3}
                 value={inputText}
-                onChange={(e) => setInputText(e.target.value)}
+                onChange={(e) => {
+                  setInputText(e.target.value);
+                  if (lastInputWasVoice && !e.target.value.trim()) {
+                    setLastInputWasVoice(false);
+                  }
+                }}
                 placeholder={
                   preferredLanguage === 'mr'
                     ? 'तुमची तक्रार येथे लिहा किंवा माइक बटणावर क्लिक करून बोला...'
@@ -529,8 +723,26 @@ export function CitizenPortal({
                       ? 'अपनी शिकायत यहाँ लिखें या माइक दबाकर बोलें...'
                       : 'Describe the issue, landmark, and taluka in English, Hindi, or Marathi…'
                 }
-                className="w-full resize-none rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-100"
+                className={`w-full resize-none rounded-lg border bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 ${
+                  recording
+                    ? 'border-blue-600 ring-2 ring-blue-100'
+                    : 'border-slate-200 focus:border-blue-700 focus:ring-blue-100'
+                }`}
               />
+              {(recording || transcribing || voiceTranscriptNotice) && (
+                <p
+                  className={`mt-1.5 text-xs ${
+                    recording || transcribing ? 'text-blue-800 font-medium' : 'text-emerald-700'
+                  }`}
+                  role="status"
+                >
+                  {recording
+                    ? voiceMode === 'live'
+                      ? 'Speaking? Words appear live above. Click Stop when done to review before analyzing.'
+                      : 'Recording voice note… click Stop when done to convert speech to text before analyzing.'
+                    : voiceTranscriptNotice}
+                </p>
+              )}
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -538,11 +750,11 @@ export function CitizenPortal({
                 <button
                   type="button"
                   onClick={handleStartRecording}
-                  disabled={analyzing}
+                  disabled={analyzing || transcribing}
                   className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-60 transition-colors whitespace-nowrap"
                 >
                   <Mic className="h-3.5 w-3.5 text-blue-800" aria-hidden="true" />
-                  <span>Record Voice</span>
+                  <span>{transcribing ? 'Transcribing…' : 'Speak (Voice to Text)'}</span>
                 </button>
               ) : (
                 <button
@@ -551,13 +763,17 @@ export function CitizenPortal({
                   className="inline-flex items-center gap-2 rounded-lg bg-red-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-red-800 transition-colors whitespace-nowrap tabular-nums"
                 >
                   <Square className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
-                  <span>Stop & Analyze ({recordSeconds}s)</span>
+                  <span>
+                    {voiceMode === 'live'
+                      ? `Stop Speaking (${recordSeconds}s)`
+                      : `Stop & Transcribe (${recordSeconds}s)`}
+                  </span>
                 </button>
               )}
 
               <button
                 type="submit"
-                disabled={analyzing || !inputText.trim()}
+                disabled={analyzing || transcribing || recording || !inputText.trim()}
                 className="inline-flex items-center gap-2 rounded-lg bg-blue-900 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-50 transition-colors whitespace-nowrap"
               >
                 <Send className="h-3.5 w-3.5" aria-hidden="true" />

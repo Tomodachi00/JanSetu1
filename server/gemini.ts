@@ -49,12 +49,13 @@ export async function runIntakeAgent(params: {
 }): Promise<{ draft: DraftComplaint; model: string; latencyMs: number }> {
   const start = Date.now();
   const ai = getClient();
-  const model = 'gemini-helium';
+  const isVoice = Boolean(params.audioBase64 && params.audioMimeType);
+  const model = isVoice ? 'gemini-helium' : 'gemini-3.5-flash-lite';
 
   const categoryListText = params.categories
     .map(
       (c) =>
-        `${c.category_id}: ${c.category_name} / ${c.subcategory} (sensitive=${c.is_sensitive}, hide_id=${c.identity_hidden})`,
+        `${c.category_id}|${c.category_name}/${c.subcategory}${c.is_sensitive ? '|SENSITIVE' : ''}${c.identity_hidden ? '|ANON' : ''}`,
     )
     .join('\n');
 
@@ -122,7 +123,7 @@ Official Categories:\n${categoryListText}`;
     model,
     input: inputBlocks,
     system_instruction: systemInstruction,
-    generation_config: { thinking_level: 'low' },
+    generation_config: { thinking_level: isVoice ? 'low' : 'minimal' },
     response_format: {
       type: 'text',
       mime_type: 'application/json',
@@ -181,14 +182,87 @@ Official Categories:\n${categoryListText}`;
   return { draft, model, latencyMs: Date.now() - start };
 }
 
-export async function generateEmbeddingVector(text: string): Promise<number[] | undefined> {
+export async function transcribeVoiceAudio(params: {
+  audioBase64: string;
+  audioMimeType: string;
+  preferredLanguage?: SupportedLanguage;
+}): Promise<{ transcript: string; language: SupportedLanguage; model: string; latencyMs: number }> {
+  const start = Date.now();
+  const ai = getClient();
+  const model = 'gemini-helium';
+  const langHint =
+    params.preferredLanguage === 'mr'
+      ? 'Marathi'
+      : params.preferredLanguage === 'hi'
+        ? 'Hindi'
+        : 'English, Hindi, or Marathi';
+
+  const schema = {
+    type: 'object',
+    properties: {
+      language: { type: 'string', enum: ['en', 'hi', 'mr'] },
+      transcript: { type: 'string' },
+    },
+    required: ['language', 'transcript'],
+  };
+
+  const interaction = await ai.interactions.create({
+    model,
+    input: [
+      {
+        type: 'audio',
+        mime_type: params.audioMimeType,
+        data: params.audioBase64,
+      },
+      {
+        type: 'text',
+        text: `Transcribe the spoken complaint faithfully in its original language (likely ${langHint}). Do not translate or summarize.`,
+      },
+    ],
+    system_instruction: 'Return JSON with the exact spoken transcript and detected language code (en, hi, or mr).',
+    generation_config: { thinking_level: 'low' },
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema,
+    },
+    store: false,
+  });
+
+  const parsed = extractJsonObject<{ language: SupportedLanguage; transcript: string }>(
+    interaction.output_text,
+  );
+  const transcript = (parsed.transcript ?? '').trim();
+  if (!transcript) {
+    throw new Error('Could not detect clear speech in the audio recording.');
+  }
+
+  return {
+    transcript,
+    language: (['en', 'hi', 'mr'].includes(parsed.language)
+      ? parsed.language
+      : params.preferredLanguage ?? 'en') as SupportedLanguage,
+    model,
+    latencyMs: Date.now() - start,
+  };
+}
+
+export async function generateEmbeddingVector(
+  text: string,
+  timeoutMs = 2500,
+): Promise<number[] | undefined> {
   if (!isGeminiConfigured()) return undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const ai = getClient();
-    const res = await ai.models.embedContent({
+    const embedPromise = ai.models.embedContent({
       model: 'gemini-embedding-2',
       contents: [text.slice(0, 1000)],
     });
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`Embedding timeout after ${timeoutMs}ms`)), timeoutMs);
+    });
+    const res = await Promise.race([embedPromise, timeoutPromise]);
     const values = res.embeddings?.[0]?.values;
     if (Array.isArray(values) && values.length > 0) {
       return values;
@@ -198,6 +272,8 @@ export async function generateEmbeddingVector(text: string): Promise<number[] | 
     // Log clearly on server; callers still retain deterministic lexical similarity without faking embeddings
     console.warn('[gemini-embedding-2] Embedding request skipped:', err instanceof Error ? err.message : err);
     return undefined;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 

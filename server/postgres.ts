@@ -168,6 +168,34 @@ export class PostgresDatabase {
   }
 
   public async saveState(state: DatabaseState, options?: { replaceAll?: boolean }): Promise<void> {
+    await this.saveDelta(
+      state,
+      {
+        includeMeta: true,
+        ticketRefs: state.tickets.map((t) => t.ref_number),
+        incidentIds: state.incident_groups.map((g) => g.incident_id),
+        auditIds: state.audit_logs.map((a) => a.audit_id),
+        traceIds: state.traces.map((t) => t.trace_id),
+        webhookIds: state.webhooks.map((w) => w.event_id),
+        notificationIds: state.notifications.map((n) => n.notification_id),
+      },
+      options,
+    );
+  }
+
+  public async saveDelta(
+    state: DatabaseState,
+    delta: {
+      includeMeta?: boolean;
+      ticketRefs?: string[];
+      incidentIds?: string[];
+      auditIds?: string[];
+      traceIds?: string[];
+      webhookIds?: string[];
+      notificationIds?: string[];
+    },
+    options?: { replaceAll?: boolean },
+  ): Promise<void> {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
@@ -178,17 +206,27 @@ export class PostgresDatabase {
         );
       }
 
-      await client.query(
-        `INSERT INTO app_meta (id, sequence, incident_sequence, updated_at)
-         VALUES (1, $1, $2, NOW())
-         ON CONFLICT (id) DO UPDATE SET
-           sequence = EXCLUDED.sequence,
-           incident_sequence = EXCLUDED.incident_sequence,
-           updated_at = NOW()`,
-        [state.sequence, state.incident_sequence],
-      );
+      if (delta.includeMeta) {
+        await client.query(
+          `INSERT INTO app_meta (id, sequence, incident_sequence, updated_at)
+           VALUES (1, $1, $2, NOW())
+           ON CONFLICT (id) DO UPDATE SET
+             sequence = EXCLUDED.sequence,
+             incident_sequence = EXCLUDED.incident_sequence,
+             updated_at = NOW()`,
+          [state.sequence, state.incident_sequence],
+        );
+      }
+
+      const ticketSet = new Set(delta.ticketRefs ?? []);
+      const incidentSet = new Set(delta.incidentIds ?? []);
+      const auditSet = new Set(delta.auditIds ?? []);
+      const traceSet = new Set(delta.traceIds ?? []);
+      const webhookSet = new Set(delta.webhookIds ?? []);
+      const notificationSet = new Set(delta.notificationIds ?? []);
 
       for (const ticket of state.tickets) {
+        if (!ticketSet.has(ticket.ref_number)) continue;
         await client.query(
           `INSERT INTO tickets (
              ref_number, status, category_id, department_id, taluka,
@@ -220,6 +258,7 @@ export class PostgresDatabase {
       }
 
       for (const group of state.incident_groups) {
+        if (!incidentSet.has(group.incident_id)) continue;
         await client.query(
           `INSERT INTO incident_groups (incident_id, category_id, taluka, status, updated_at, data)
            VALUES ($1, $2, $3, $4, $5, $6::jsonb)
@@ -241,6 +280,7 @@ export class PostgresDatabase {
       }
 
       for (const audit of state.audit_logs) {
+        if (!auditSet.has(audit.audit_id)) continue;
         await client.query(
           `INSERT INTO audit_logs (audit_id, ticket_ref, actor, timestamp, data)
            VALUES ($1, $2, $3, $4, $5::jsonb)
@@ -260,6 +300,7 @@ export class PostgresDatabase {
       }
 
       for (const trace of state.traces) {
+        if (!traceSet.has(trace.trace_id)) continue;
         await client.query(
           `INSERT INTO traces (trace_id, ticket_ref, langfuse_synced, created_at, data)
            VALUES ($1, $2, $3, $4, $5::jsonb)
@@ -278,6 +319,7 @@ export class PostgresDatabase {
       }
 
       for (const wh of state.webhooks) {
+        if (!webhookSet.has(wh.event_id)) continue;
         await client.query(
           `INSERT INTO webhooks (event_id, ticket_ref, department_id, timestamp, data)
            VALUES ($1, $2, $3, $4, $5::jsonb)
@@ -297,6 +339,7 @@ export class PostgresDatabase {
       }
 
       for (const ntf of state.notifications) {
+        if (!notificationSet.has(ntf.notification_id)) continue;
         await client.query(
           `INSERT INTO notifications (notification_id, ticket_ref, channel, timestamp, data)
            VALUES ($1, $2, $3, $4, $5::jsonb)

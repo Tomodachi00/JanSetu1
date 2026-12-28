@@ -57,6 +57,19 @@ export async function submitIntakeDraft(payload: {
   return handleJson(res);
 }
 
+export async function transcribeVoiceNote(payload: {
+  audioBase64: string;
+  audioMimeType: string;
+  preferredLanguage?: SupportedLanguage;
+}): Promise<{ transcript: string; language: SupportedLanguage; model: string; latencyMs: number }> {
+  const res = await fetch(apiUrl('/api/intake/transcribe'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return handleJson(res);
+}
+
 export async function confirmGrievanceDraft(draft: DraftComplaint): Promise<{
   ticket: Ticket;
   trace: PipelineTrace;

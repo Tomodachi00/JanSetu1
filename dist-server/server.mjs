@@ -1485,9 +1485,10 @@ function extractJsonObject(rawText) {
 async function runIntakeAgent(params) {
   const start = Date.now();
   const ai = getClient();
-  const model = "gemini-helium";
+  const isVoice = Boolean(params.audioBase64 && params.audioMimeType);
+  const model = isVoice ? "gemini-helium" : "gemini-3.5-flash-lite";
   const categoryListText = params.categories.map(
-    (c) => `${c.category_id}: ${c.category_name} / ${c.subcategory} (sensitive=${c.is_sensitive}, hide_id=${c.identity_hidden})`
+    (c) => `${c.category_id}|${c.category_name}/${c.subcategory}${c.is_sensitive ? "|SENSITIVE" : ""}${c.identity_hidden ? "|ANON" : ""}`
   ).join("\n");
   const systemInstruction = `You are the Multilingual Citizen Grievance Intake Agent for JanSetu (HackFusion 4).
 Accept messy complaints in Marathi (\u092E\u0930\u093E\u0920\u0940), Hindi (\u0939\u093F\u0928\u094D\u0926\u0940), or English \u2014 either text or audio voice recording.
@@ -1543,7 +1544,7 @@ ${categoryListText}`;
     model,
     input: inputBlocks,
     system_instruction: systemInstruction,
-    generation_config: { thinking_level: "low" },
+    generation_config: { thinking_level: isVoice ? "low" : "minimal" },
     response_format: {
       type: "text",
       mime_type: "application/json",
@@ -1577,14 +1578,68 @@ ${categoryListText}`;
   };
   return { draft, model, latencyMs: Date.now() - start };
 }
-async function generateEmbeddingVector(text) {
+async function transcribeVoiceAudio(params) {
+  const start = Date.now();
+  const ai = getClient();
+  const model = "gemini-helium";
+  const langHint = params.preferredLanguage === "mr" ? "Marathi" : params.preferredLanguage === "hi" ? "Hindi" : "English, Hindi, or Marathi";
+  const schema = {
+    type: "object",
+    properties: {
+      language: { type: "string", enum: ["en", "hi", "mr"] },
+      transcript: { type: "string" }
+    },
+    required: ["language", "transcript"]
+  };
+  const interaction = await ai.interactions.create({
+    model,
+    input: [
+      {
+        type: "audio",
+        mime_type: params.audioMimeType,
+        data: params.audioBase64
+      },
+      {
+        type: "text",
+        text: `Transcribe the spoken complaint faithfully in its original language (likely ${langHint}). Do not translate or summarize.`
+      }
+    ],
+    system_instruction: "Return JSON with the exact spoken transcript and detected language code (en, hi, or mr).",
+    generation_config: { thinking_level: "low" },
+    response_format: {
+      type: "text",
+      mime_type: "application/json",
+      schema
+    },
+    store: false
+  });
+  const parsed = extractJsonObject(
+    interaction.output_text
+  );
+  const transcript = (parsed.transcript ?? "").trim();
+  if (!transcript) {
+    throw new Error("Could not detect clear speech in the audio recording.");
+  }
+  return {
+    transcript,
+    language: ["en", "hi", "mr"].includes(parsed.language) ? parsed.language : params.preferredLanguage ?? "en",
+    model,
+    latencyMs: Date.now() - start
+  };
+}
+async function generateEmbeddingVector(text, timeoutMs = 2500) {
   if (!isGeminiConfigured()) return void 0;
+  let timer;
   try {
     const ai = getClient();
-    const res = await ai.models.embedContent({
+    const embedPromise = ai.models.embedContent({
       model: "gemini-embedding-2",
       contents: [text.slice(0, 1e3)]
     });
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`Embedding timeout after ${timeoutMs}ms`)), timeoutMs);
+    });
+    const res = await Promise.race([embedPromise, timeoutPromise]);
     const values = res.embeddings?.[0]?.values;
     if (Array.isArray(values) && values.length > 0) {
       return values;
@@ -1593,6 +1648,8 @@ async function generateEmbeddingVector(text) {
   } catch (err) {
     console.warn("[gemini-embedding-2] Embedding request skipped:", err instanceof Error ? err.message : err);
     return void 0;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 async function generateCitizenAckMessage(params) {
@@ -1764,6 +1821,21 @@ var PostgresDatabase = class {
     };
   }
   async saveState(state, options) {
+    await this.saveDelta(
+      state,
+      {
+        includeMeta: true,
+        ticketRefs: state.tickets.map((t) => t.ref_number),
+        incidentIds: state.incident_groups.map((g) => g.incident_id),
+        auditIds: state.audit_logs.map((a) => a.audit_id),
+        traceIds: state.traces.map((t) => t.trace_id),
+        webhookIds: state.webhooks.map((w) => w.event_id),
+        notificationIds: state.notifications.map((n) => n.notification_id)
+      },
+      options
+    );
+  }
+  async saveDelta(state, delta, options) {
     const client = await this.pool.connect();
     try {
       await client.query("BEGIN");
@@ -1772,16 +1844,25 @@ var PostgresDatabase = class {
           "TRUNCATE TABLE notifications, webhooks, traces, audit_logs, incident_groups, tickets, app_meta"
         );
       }
-      await client.query(
-        `INSERT INTO app_meta (id, sequence, incident_sequence, updated_at)
-         VALUES (1, $1, $2, NOW())
-         ON CONFLICT (id) DO UPDATE SET
-           sequence = EXCLUDED.sequence,
-           incident_sequence = EXCLUDED.incident_sequence,
-           updated_at = NOW()`,
-        [state.sequence, state.incident_sequence]
-      );
+      if (delta.includeMeta) {
+        await client.query(
+          `INSERT INTO app_meta (id, sequence, incident_sequence, updated_at)
+           VALUES (1, $1, $2, NOW())
+           ON CONFLICT (id) DO UPDATE SET
+             sequence = EXCLUDED.sequence,
+             incident_sequence = EXCLUDED.incident_sequence,
+             updated_at = NOW()`,
+          [state.sequence, state.incident_sequence]
+        );
+      }
+      const ticketSet = new Set(delta.ticketRefs ?? []);
+      const incidentSet = new Set(delta.incidentIds ?? []);
+      const auditSet = new Set(delta.auditIds ?? []);
+      const traceSet = new Set(delta.traceIds ?? []);
+      const webhookSet = new Set(delta.webhookIds ?? []);
+      const notificationSet = new Set(delta.notificationIds ?? []);
       for (const ticket of state.tickets) {
+        if (!ticketSet.has(ticket.ref_number)) continue;
         await client.query(
           `INSERT INTO tickets (
              ref_number, status, category_id, department_id, taluka,
@@ -1812,6 +1893,7 @@ var PostgresDatabase = class {
         );
       }
       for (const group of state.incident_groups) {
+        if (!incidentSet.has(group.incident_id)) continue;
         await client.query(
           `INSERT INTO incident_groups (incident_id, category_id, taluka, status, updated_at, data)
            VALUES ($1, $2, $3, $4, $5, $6::jsonb)
@@ -1832,6 +1914,7 @@ var PostgresDatabase = class {
         );
       }
       for (const audit of state.audit_logs) {
+        if (!auditSet.has(audit.audit_id)) continue;
         await client.query(
           `INSERT INTO audit_logs (audit_id, ticket_ref, actor, timestamp, data)
            VALUES ($1, $2, $3, $4, $5::jsonb)
@@ -1850,6 +1933,7 @@ var PostgresDatabase = class {
         );
       }
       for (const trace of state.traces) {
+        if (!traceSet.has(trace.trace_id)) continue;
         await client.query(
           `INSERT INTO traces (trace_id, ticket_ref, langfuse_synced, created_at, data)
            VALUES ($1, $2, $3, $4, $5::jsonb)
@@ -1867,6 +1951,7 @@ var PostgresDatabase = class {
         );
       }
       for (const wh of state.webhooks) {
+        if (!webhookSet.has(wh.event_id)) continue;
         await client.query(
           `INSERT INTO webhooks (event_id, ticket_ref, department_id, timestamp, data)
            VALUES ($1, $2, $3, $4, $5::jsonb)
@@ -1885,6 +1970,7 @@ var PostgresDatabase = class {
         );
       }
       for (const ntf of state.notifications) {
+        if (!notificationSet.has(ntf.notification_id)) continue;
         await client.query(
           `INSERT INTO notifications (notification_id, ticket_ref, channel, timestamp, data)
            VALUES ($1, $2, $3, $4, $5::jsonb)
@@ -2049,7 +2135,9 @@ var GrievanceStore = class {
     const snapshot = JSON.parse(JSON.stringify(this.db));
     if (this.pgDb) {
       const pg = this.pgDb;
-      const job = this.saveChain.catch(() => void 0).then(() => pg.saveState(snapshot, options));
+      const job = this.saveChain.catch(() => void 0).then(
+        () => options?.delta && !options?.replaceAll ? pg.saveDelta(snapshot, options.delta) : pg.saveState(snapshot, { replaceAll: options?.replaceAll })
+      );
       this.saveChain = job;
       return job;
     }
@@ -2065,7 +2153,7 @@ var GrievanceStore = class {
     );
     if (target) {
       target.message = message;
-      await this.persist();
+      await this.persist({ delta: { notificationIds: [target.notification_id] } });
     }
   }
   maskContact(contact) {
@@ -2291,7 +2379,7 @@ var GrievanceStore = class {
       throw new Error(`Trace ${traceId} not found.`);
     }
     const result = await this.emitLangfuseTrace(trace);
-    await this.persist();
+    await this.persist({ delta: { traceIds: [trace.trace_id] } });
     if (!result.synced) {
       throw new Error(result.error || "Langfuse trace sync failed.");
     }
@@ -2493,12 +2581,52 @@ var GrievanceStore = class {
       createdAtIso: (/* @__PURE__ */ new Date()).toISOString(),
       elapsedHours: 0,
       embedding: options?.embedding,
-      modelName: options?.modelName ?? "gemini-helium",
+      modelName: options?.modelName ?? "gemini-3.5-flash-lite",
       customAckMessage: options?.customAckMessage
     });
-    await this.emitLangfuseTrace(res.trace);
-    await this.persist();
-    return res;
+    if (!options?.deferLangfuseSync) {
+      await this.emitLangfuseTrace(res.trace);
+    }
+    const waNotification = this.db.notifications.find(
+      (n) => n.ticket_ref === res.ticket.ref_number && n.channel === "whatsapp"
+    );
+    const emailNotification = this.db.notifications.find(
+      (n) => n.ticket_ref === res.ticket.ref_number && n.channel === "email"
+    );
+    const latestAudit = this.db.audit_logs.find((a) => a.ticket_ref === res.ticket.ref_number);
+    const latestWebhook = this.db.webhooks.find((w) => w.ticket_ref === res.ticket.ref_number);
+    const ticketRefs = [res.ticket.ref_number];
+    const incidentIds = [];
+    if (res.ticket.root_incident_id) {
+      incidentIds.push(res.ticket.root_incident_id);
+      const grp = this.db.incident_groups.find(
+        (g) => g.incident_id === res.ticket.root_incident_id
+      );
+      if (grp) {
+        for (const ref of grp.ticket_refs) {
+          if (!ticketRefs.includes(ref)) ticketRefs.push(ref);
+        }
+      }
+    }
+    await this.persist({
+      delta: {
+        includeMeta: true,
+        ticketRefs,
+        incidentIds,
+        auditIds: latestAudit ? [latestAudit.audit_id] : [],
+        traceIds: [res.trace.trace_id],
+        webhookIds: latestWebhook ? [latestWebhook.event_id] : [],
+        notificationIds: [
+          ...waNotification ? [waNotification.notification_id] : [],
+          ...emailNotification ? [emailNotification.notification_id] : []
+        ]
+      }
+    });
+    return {
+      ticket: res.ticket,
+      trace: res.trace,
+      ackMessage: waNotification?.message ?? ""
+    };
   }
   insertTicketFromDraftInternal(draft, opts) {
     this.db.sequence += 1;
@@ -2789,8 +2917,9 @@ var GrievanceStore = class {
       ticket.resolution_note = params.note;
     }
     const dept = this.departments.find((d) => d.department_id === ticket.department_id) ?? this.departments[0];
+    const auditId = `AUD-${Date.now().toString(36).toUpperCase()}`;
     this.db.audit_logs.unshift({
-      audit_id: `AUD-${Date.now().toString(36).toUpperCase()}`,
+      audit_id: auditId,
       ticket_ref: ticket.ref_number,
       actor: params.actor,
       actor_name: params.actorName,
@@ -2811,9 +2940,15 @@ var GrievanceStore = class {
         output_summary: params.summary
       });
     }
+    const webhookIds = [];
+    const notificationIds = [];
     if (params.isDispute || params.nextStatus === "escalated" || params.nextStatus === "resolved") {
+      const eventId = `WH-${Date.now().toString(36).toUpperCase()}`;
+      const notificationId = `NTF-${Date.now().toString(36).toUpperCase()}`;
+      webhookIds.push(eventId);
+      notificationIds.push(notificationId);
       this.db.webhooks.unshift({
-        event_id: `WH-${Date.now().toString(36).toUpperCase()}`,
+        event_id: eventId,
         ticket_ref: ticket.ref_number,
         department_id: dept.department_id,
         endpoint: dept.webhook_endpoint,
@@ -2828,7 +2963,7 @@ var GrievanceStore = class {
         }
       });
       this.db.notifications.unshift({
-        notification_id: `NTF-${Date.now().toString(36).toUpperCase()}`,
+        notification_id: notificationId,
         ticket_ref: ticket.ref_number,
         channel: params.isDispute ? "email" : "whatsapp",
         recipient: params.isDispute ? dept.contact_email : ticket.citizen_contact_masked,
@@ -2838,7 +2973,15 @@ var GrievanceStore = class {
         status: "delivered"
       });
     }
-    this.persist();
+    void this.persist({
+      delta: {
+        ticketRefs: [ticket.ref_number],
+        auditIds: [auditId],
+        traceIds: trace ? [trace.trace_id] : [],
+        webhookIds,
+        notificationIds
+      }
+    });
     return ticket;
   }
   getMetrics() {
@@ -3056,6 +3199,37 @@ app.post("/api/intake/draft", async (req, res) => {
     res.status(502).json({ error: message });
   }
 });
+app.post("/api/intake/transcribe", async (req, res) => {
+  const TranscribeSchema = z.object({
+    audioBase64: z.string().min(10).max(1e7),
+    audioMimeType: z.string().min(3).max(120),
+    preferredLanguage: z.enum(["en", "hi", "mr"]).optional()
+  });
+  const parsed = TranscribeSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "Invalid voice recording payload." });
+    return;
+  }
+  if (!isGeminiConfigured()) {
+    res.status(503).json({
+      error: "GEMINI_API_KEY is not configured for server-side voice transcription.",
+      code: "GEMINI_NOT_CONFIGURED"
+    });
+    return;
+  }
+  try {
+    const result = await transcribeVoiceAudio({
+      audioBase64: parsed.data.audioBase64,
+      audioMimeType: parsed.data.audioMimeType,
+      preferredLanguage: parsed.data.preferredLanguage
+    });
+    res.json(result);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Failed to transcribe voice note.";
+    console.error("[POST /api/intake/transcribe]", message);
+    res.status(502).json({ error: message });
+  }
+});
 app.post("/api/tickets/confirm", async (req, res) => {
   const parsed = ConfirmDraftSchema.safeParse(req.body);
   if (!parsed.success) {
@@ -3064,19 +3238,31 @@ app.post("/api/tickets/confirm", async (req, res) => {
   }
   const draft = parsed.data.draft;
   const embedding = await generateEmbeddingVector(
-    `${draft.raw_text} ${draft.description} ${draft.taluka} ${draft.locality}`
+    `${draft.raw_text} ${draft.description} ${draft.taluka} ${draft.locality}`,
+    2500
   );
-  let customAckMessage;
   const cat = store.categories.find((c) => c.category_id === draft.category_id) ?? store.categories[0];
   const dept = store.departments.find((d) => d.department_id === cat.department_id) ?? store.departments[0];
-  const { ticket, trace } = await store.insertTicketFromDraft(draft, {
+  const intakeModel = isGeminiConfigured() ? draft.input_mode === "voice" ? "gemini-helium" : "gemini-3.5-flash-lite" : "deterministic-policy";
+  const { ticket, trace, ackMessage } = await store.insertTicketFromDraft(draft, {
     embedding,
-    modelName: isGeminiConfigured() ? "gemini-helium" : "deterministic-policy",
-    customAckMessage
+    modelName: intakeModel,
+    deferLangfuseSync: true
   });
+  res.status(201).json({
+    ticket,
+    trace,
+    ack_message: ackMessage,
+    state: store.getAppState()
+  });
+  const bgTasks = [
+    store.syncTraceToLangfuse(trace.trace_id).catch((err) => {
+      console.warn("[Langfuse background sync]", err instanceof Error ? err.message : err);
+    })
+  ];
   if (isGeminiConfigured()) {
-    try {
-      const ack = await generateCitizenAckMessage({
+    bgTasks.push(
+      generateCitizenAckMessage({
         language: ticket.language,
         refNumber: ticket.ref_number,
         departmentName: dept.department_name,
@@ -3085,19 +3271,15 @@ app.post("/api/tickets/confirm", async (req, res) => {
         isSensitive: ticket.is_sensitive,
         identityHidden: ticket.identity_hidden,
         ragEvidence: ticket.rag_evidence
-      });
-      customAckMessage = ack.message;
-      await store.updateNotificationMessage(ticket.ref_number, "whatsapp", ack.message);
-    } catch (err) {
-      console.warn("[gemini-3.5-flash-lite] Ack skipped:", err instanceof Error ? err.message : err);
-    }
+      }).then((ack) => store.updateNotificationMessage(ticket.ref_number, "whatsapp", ack.message)).catch((err) => {
+        console.warn(
+          "[gemini-3.5-flash-lite] Background ack skipped:",
+          err instanceof Error ? err.message : err
+        );
+      })
+    );
   }
-  res.status(201).json({
-    ticket,
-    trace,
-    ack_message: customAckMessage,
-    state: store.getAppState()
-  });
+  void Promise.allSettled(bgTasks);
 });
 app.get("/api/tickets/:ref", (req, res) => {
   const ticket = store.getTicket(req.params.ref);
