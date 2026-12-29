@@ -4,7 +4,7 @@ import type {
   GrievanceCategory,
   HistoricalGrievance,
   SupportedLanguage,
-} from './types';
+} from './types.ts';
 
 export const TALUKAS: string[] = [
   'Nanded',

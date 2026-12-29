@@ -3,21 +3,21 @@ import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import { z } from 'zod';
-import { transitionTicketStatus } from './src/core/grievanceLogic';
-import type { DraftComplaint, SupportedLanguage } from './src/core/types';
+import { transitionTicketStatus } from './src/core/grievanceLogic.ts';
+import type { DraftComplaint, SupportedLanguage } from './src/core/types.ts';
 import {
   createOfficerSession,
   revokeOfficerSession,
   verifyOfficerSession,
-} from './server/auth';
+} from './server/auth.ts';
 import {
   generateCitizenAckMessage,
   generateEmbeddingVector,
   isGeminiConfigured,
   runIntakeAgent,
   transcribeVoiceAudio,
-} from './server/gemini';
-import { GrievanceStore } from './server/store';
+} from './server/gemini.ts';
+import { GrievanceStore } from './server/store.ts';
 
 const app = express();
 app.set('trust proxy', 1);

@@ -10,14 +10,14 @@ import {
   departmentsToCsv,
   generateHistoricalGrievances,
   historyToCsv,
-} from '../src/core/csvSeed';
+} from '../src/core/csvSeed.ts';
 import {
   detectDuplicateGroup,
   evaluatePolicyGate,
   maskCitizenIdentity,
   predictSlaRisk,
   retrieveSimilarCases,
-} from '../src/core/grievanceLogic';
+} from '../src/core/grievanceLogic.ts';
 import type {
   AppStatePayload,
   AuditLogEntry,
@@ -34,7 +34,7 @@ import type {
   Ticket,
   TraceSpan,
   WebhookEvent,
-} from '../src/core/types';
+} from '../src/core/types.ts';
 import {
   generateTrackingCode,
   hashPassword,
@@ -43,9 +43,9 @@ import {
   timingSafeEqualHex,
   verifyPassword,
   verifyTrackingCode,
-} from './auth';
-import { isGeminiConfigured } from './gemini';
-import { PostgresDatabase, type DatabaseState } from './postgres';
+} from './auth.ts';
+import { isGeminiConfigured } from './gemini.ts';
+import { PostgresDatabase, type DatabaseState } from './postgres.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const DB_FILE = path.join(DATA_DIR, 'jansetu_db.json');

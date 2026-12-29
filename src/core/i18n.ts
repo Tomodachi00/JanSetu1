@@ -1,4 +1,4 @@
-import type { SlaRiskLevel, SupportedLanguage, TicketStatus } from './types';
+import type { SlaRiskLevel, SupportedLanguage, TicketStatus } from './types.ts';
 
 export interface UiStrings {
   brandSub: string;

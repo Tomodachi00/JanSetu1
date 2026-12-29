@@ -6,9 +6,9 @@ import type {
   PipelineTrace,
   Ticket,
   WebhookEvent,
-} from '../src/core/types';
+} from '../src/core/types.ts';
 
-import type { OfficerCredentialRecord } from './auth';
+import type { OfficerCredentialRecord } from './auth.ts';
 
 export interface DatabaseState {
   sequence: number;

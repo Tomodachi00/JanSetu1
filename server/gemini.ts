@@ -1,5 +1,5 @@
 import { GoogleGenAI } from '@google/genai';
-import { TALUKAS } from '../src/core/csvSeed';
+import { TALUKAS } from '../src/core/csvSeed.ts';
 import type {
   DraftComplaint,
   GrievanceCategory,
@@ -7,7 +7,7 @@ import type {
   SentimentLabel,
   SupportedLanguage,
   UrgencyLevel,
-} from '../src/core/types';
+} from '../src/core/types.ts';
 
 export function isGeminiConfigured(): boolean {
   const key = process.env.GEMINI_API_KEY;

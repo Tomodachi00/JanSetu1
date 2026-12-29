@@ -8,7 +8,7 @@ import type {
   SlaRiskLevel,
   Ticket,
   TicketStatus,
-} from './types';
+} from './types.ts';
 
 export const CONFIDENCE_THRESHOLD = 0.75;
 export const DUPLICATE_SIMILARITY_THRESHOLD = 0.42;
