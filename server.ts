@@ -5,11 +5,7 @@ import path from 'path';
 import { z } from 'zod';
 import { transitionTicketStatus } from './src/core/grievanceLogic.ts';
 import type { DraftComplaint, SupportedLanguage } from './src/core/types.ts';
-import {
-  createOfficerSession,
-  revokeOfficerSession,
-  verifyOfficerSession,
-} from './server/auth.ts';
+import { verifyOfficerSession } from './server/auth.ts';
 import {
   generateCitizenAckMessage,
   generateEmbeddingVector,
@@ -226,7 +222,7 @@ app.post('/api/auth/setup-officer', authLimiter, async (req, res) => {
   }
   try {
     const claimed = await store.claimInitialOfficerAuth(parsed.data.email, parsed.data.password);
-    const session = createOfficerSession(claimed.email);
+    const session = await store.createPersistedOfficerSession(claimed.email);
     res.status(201).json({
       token: session.token,
       expires_at: session.expiresAt,
@@ -240,7 +236,7 @@ app.post('/api/auth/setup-officer', authLimiter, async (req, res) => {
   }
 });
 
-app.post('/api/auth/login', authLimiter, (req, res) => {
+app.post('/api/auth/login', authLimiter, async (req, res) => {
   const parsed = OfficerLoginSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Enter a valid email and password.' });
@@ -259,7 +255,7 @@ app.post('/api/auth/login', authLimiter, (req, res) => {
     res.status(401).json({ error: 'Invalid officer email or password.' });
     return;
   }
-  const session = createOfficerSession(result.email);
+  const session = await store.createPersistedOfficerSession(result.email);
   res.json({
     token: session.token,
     expires_at: session.expiresAt,
@@ -267,8 +263,8 @@ app.post('/api/auth/login', authLimiter, (req, res) => {
   });
 });
 
-app.post('/api/auth/logout', (req, res) => {
-  revokeOfficerSession(req.headers.authorization);
+app.post('/api/auth/logout', async (req, res) => {
+  await store.revokePersistedOfficerSession(req.headers.authorization);
   res.json({ ok: true });
 });
 

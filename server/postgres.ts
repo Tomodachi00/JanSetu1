@@ -8,7 +8,7 @@ import type {
   WebhookEvent,
 } from '../src/core/types.ts';
 
-import type { OfficerCredentialRecord } from './auth.ts';
+import type { OfficerCredentialRecord, OfficerSessionRecord } from './auth.ts';
 
 export interface DatabaseState {
   sequence: number;
@@ -20,6 +20,7 @@ export interface DatabaseState {
   webhooks: WebhookEvent[];
   notifications: NotificationEvent[];
   officer_auth?: OfficerCredentialRecord | null;
+  officer_sessions?: OfficerSessionRecord[];
 }
 
 function resolveSslConfig(connectionString: string): PoolConfig['ssl'] {
@@ -127,11 +128,20 @@ export class PostgresDatabase {
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
 
+      CREATE TABLE IF NOT EXISTS officer_sessions (
+        token_hash TEXT PRIMARY KEY,
+        email TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'officer',
+        expires_at TIMESTAMPTZ NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
       CREATE INDEX IF NOT EXISTS idx_tickets_status ON tickets (status);
       CREATE INDEX IF NOT EXISTS idx_tickets_taluka ON tickets (taluka);
       CREATE INDEX IF NOT EXISTS idx_audit_logs_ticket_ref ON audit_logs (ticket_ref);
       CREATE INDEX IF NOT EXISTS idx_traces_ticket_ref ON traces (ticket_ref);
       CREATE INDEX IF NOT EXISTS idx_notifications_ticket_ref ON notifications (ticket_ref);
+      CREATE INDEX IF NOT EXISTS idx_officer_sessions_expires_at ON officer_sessions (expires_at);
     `);
   }
 
@@ -147,26 +157,36 @@ export class PostgresDatabase {
       return null;
     }
 
-    const [groupsRes, auditsRes, tracesRes, webhooksRes, notificationsRes, authRes] = await Promise.all([
-      this.pool.query<{ data: IncidentGroup }>(
-        'SELECT data FROM incident_groups ORDER BY updated_at DESC',
-      ),
-      this.pool.query<{ data: AuditLogEntry }>(
-        'SELECT data FROM audit_logs ORDER BY timestamp DESC',
-      ),
-      this.pool.query<{ data: PipelineTrace }>(
-        'SELECT data FROM traces ORDER BY created_at DESC',
-      ),
-      this.pool.query<{ data: WebhookEvent }>(
-        'SELECT data FROM webhooks ORDER BY timestamp DESC',
-      ),
-      this.pool.query<{ data: NotificationEvent }>(
-        'SELECT data FROM notifications ORDER BY timestamp DESC',
-      ),
-      this.pool.query<{ email: string; password_hash: string; created_at: string }>(
-        'SELECT email, password_hash, created_at FROM officer_auth WHERE id = 1',
-      ),
-    ]);
+    const [groupsRes, auditsRes, tracesRes, webhooksRes, notificationsRes, authRes, sessionsRes] =
+      await Promise.all([
+        this.pool.query<{ data: IncidentGroup }>(
+          'SELECT data FROM incident_groups ORDER BY updated_at DESC',
+        ),
+        this.pool.query<{ data: AuditLogEntry }>(
+          'SELECT data FROM audit_logs ORDER BY timestamp DESC',
+        ),
+        this.pool.query<{ data: PipelineTrace }>(
+          'SELECT data FROM traces ORDER BY created_at DESC',
+        ),
+        this.pool.query<{ data: WebhookEvent }>(
+          'SELECT data FROM webhooks ORDER BY timestamp DESC',
+        ),
+        this.pool.query<{ data: NotificationEvent }>(
+          'SELECT data FROM notifications ORDER BY timestamp DESC',
+        ),
+        this.pool.query<{ email: string; password_hash: string; created_at: string }>(
+          'SELECT email, password_hash, created_at FROM officer_auth WHERE id = 1',
+        ),
+        this.pool.query<{
+          token_hash: string;
+          email: string;
+          role: string;
+          expires_at: string;
+          created_at: string;
+        }>(
+          'SELECT token_hash, email, role, expires_at, created_at FROM officer_sessions WHERE expires_at > NOW()',
+        ),
+      ]);
 
     const authRow = authRes.rows[0];
     return {
@@ -185,6 +205,13 @@ export class PostgresDatabase {
             created_at: new Date(authRow.created_at).toISOString(),
           }
         : null,
+      officer_sessions: sessionsRes.rows.map((r) => ({
+        token_hash: r.token_hash,
+        email: r.email,
+        role: 'officer',
+        expires_at: new Date(r.expires_at).toISOString(),
+        created_at: new Date(r.created_at).toISOString(),
+      })),
     };
   }
 
@@ -404,6 +431,29 @@ export class PostgresDatabase {
     } finally {
       client.release();
     }
+  }
+
+  public async upsertOfficerSession(session: OfficerSessionRecord): Promise<void> {
+    await this.pool.query('DELETE FROM officer_sessions WHERE expires_at <= NOW()');
+    await this.pool.query(
+      `INSERT INTO officer_sessions (token_hash, email, role, expires_at, created_at)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (token_hash) DO UPDATE SET
+         email = EXCLUDED.email,
+         role = EXCLUDED.role,
+         expires_at = EXCLUDED.expires_at`,
+      [
+        session.token_hash,
+        session.email,
+        session.role,
+        safeIso(session.expires_at),
+        safeIso(session.created_at),
+      ],
+    );
+  }
+
+  public async deleteOfficerSession(tokenHash: string): Promise<void> {
+    await this.pool.query('DELETE FROM officer_sessions WHERE token_hash = $1', [tokenHash]);
   }
 
   public async close(): Promise<void> {

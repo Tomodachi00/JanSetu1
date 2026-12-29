@@ -6,6 +6,14 @@ export interface OfficerCredentialRecord {
   created_at: string;
 }
 
+export interface OfficerSessionRecord {
+  token_hash: string;
+  email: string;
+  role: 'officer';
+  expires_at: string;
+  created_at: string;
+}
+
 interface SessionRecord {
   email: string;
   role: 'officer';
@@ -49,36 +57,71 @@ export function verifyPassword(password: string, storedHash: string): boolean {
   }
 }
 
-export function createOfficerSession(email: string): { token: string; expiresAt: string } {
-  // Purge expired entries opportunistically
+export function loadPersistedOfficerSessions(records: OfficerSessionRecord[]): void {
+  sessions.clear();
+  const now = Date.now();
+  for (const rec of records) {
+    const expiresAtMs = Date.parse(rec.expires_at);
+    if (!rec.token_hash || !rec.email || !Number.isFinite(expiresAtMs) || expiresAtMs <= now) {
+      continue;
+    }
+    sessions.set(rec.token_hash, {
+      email: rec.email,
+      role: 'officer',
+      expiresAtMs,
+    });
+  }
+}
+
+export function createOfficerSession(email: string): {
+  token: string;
+  expiresAt: string;
+  record: OfficerSessionRecord;
+} {
   const now = Date.now();
   for (const [key, sess] of sessions.entries()) {
     if (sess.expiresAtMs <= now) sessions.delete(key);
   }
   const token = crypto.randomBytes(32).toString('base64url');
+  const tokenHash = sha256Hex(token);
   const expiresAtMs = now + SESSION_TTL_MS;
-  sessions.set(sha256Hex(token), { email, role: 'officer', expiresAtMs });
-  return { token, expiresAt: new Date(expiresAtMs).toISOString() };
+  const expiresAt = new Date(expiresAtMs).toISOString();
+  const createdAt = new Date(now).toISOString();
+  sessions.set(tokenHash, { email, role: 'officer', expiresAtMs });
+  return {
+    token,
+    expiresAt,
+    record: {
+      token_hash: tokenHash,
+      email,
+      role: 'officer',
+      expires_at: expiresAt,
+      created_at: createdAt,
+    },
+  };
 }
 
 export function verifyOfficerSession(authHeader?: string): { email: string; role: 'officer' } | null {
   if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
   const token = authHeader.slice(7).trim();
   if (!token) return null;
-  const record = sessions.get(sha256Hex(token));
+  const tokenHash = sha256Hex(token);
+  const record = sessions.get(tokenHash);
   if (!record) return null;
   if (record.expiresAtMs <= Date.now()) {
-    sessions.delete(sha256Hex(token));
+    sessions.delete(tokenHash);
     return null;
   }
   return { email: record.email, role: record.role };
 }
 
-export function revokeOfficerSession(authHeader?: string): void {
-  if (!authHeader || !authHeader.startsWith('Bearer ')) return;
+export function revokeOfficerSession(authHeader?: string): string | null {
+  if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
   const token = authHeader.slice(7).trim();
-  if (!token) return;
-  sessions.delete(sha256Hex(token));
+  if (!token) return null;
+  const tokenHash = sha256Hex(token);
+  sessions.delete(tokenHash);
+  return tokenHash;
 }
 
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';

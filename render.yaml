@@ -13,7 +13,7 @@ services:
     runtime: node
     plan: free
     healthCheckPath: /api/health
-    buildCommand: npm install --include=dev && npm run build && npx esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-server/server.mjs
+    buildCommand: npm install --include=dev && npm run build
     startCommand: node dist-server/server.mjs
     envVars:
       - key: NODE_ENV

@@ -262,3 +262,81 @@ test('Identity-hidden flag triggers for Romanized confidentiality requests', () 
   assert.equal(res.identity_hidden, true);
 });
 
+test('Duplicate detection uses stricter threshold for dense embeddings than lexical fallback', () => {
+  const baseTicket: Ticket = {
+    ref_number: 'GRV-2026-1301',
+    created_at: '2026-12-29T08:00:00Z',
+    updated_at: '2026-12-29T08:00:00Z',
+    status: 'open',
+    language: 'en',
+    input_mode: 'text',
+    raw_text: 'Water tank pressure very low near Shivaji Colony Nanded.',
+    description: 'Low water supply pressure in Shivaji Colony.',
+    ai_summary: 'Low water pressure in Shivaji Colony',
+    category_id: 'CAT-03',
+    category_name: 'Water Supply',
+    subcategory: 'Low Pressure',
+    department_id: 'DEPT-02',
+    department_name: 'Water Supply & Pipeline Board',
+    assigned_officer: 'Junior Engineer (Water)',
+    taluka: 'Nanded',
+    locality: 'Shivaji Colony',
+    urgency: 'medium',
+    sentiment: 'frustrated',
+    confidence: 0.9,
+    citizen_display_name: 'Citizen A',
+    citizen_contact_masked: '+91-*****-1111',
+    is_sensitive: false,
+    identity_hidden: false,
+    policy_gate: evaluatePolicyGate({
+      category: SEED_CATEGORIES[2],
+      confidence: 0.9,
+      rawText: 'low pressure',
+      refSeed: 'GRV-2026-1301',
+    }),
+    rag_evidence: [],
+    sla_prediction: {
+      sla_days: 2,
+      sla_hours: 48,
+      elapsed_hours: 1,
+      historical_avg_hours: 34,
+      historical_p90_hours: 52,
+      remaining_hours: 47,
+      predicted_total_hours: 34,
+      risk_level: 'nominal',
+      alert_message: 'ok',
+    },
+    trace_id: 'TRC-EMB-1',
+    dispute_count: 0,
+    embedding: [1, 0, 0, 0],
+  };
+
+  // Cosine similarity of [1, 0, 0, 0] and [0.65, 0.76, 0, 0] is ~0.65 (typical loosely related civic text)
+  const looseMatch = detectDuplicateGroup({
+    text: 'Broken valve leaking near Gandhi Nagar park',
+    categoryId: 'CAT-03',
+    taluka: 'Nanded',
+    createdAtIso: '2026-12-29T10:00:00Z',
+    existingTickets: [baseTicket],
+    existingGroups: [],
+    embedding: [0.65, 0.76, 0, 0],
+  });
+  assert.equal(looseMatch.mode, 'embedding');
+  assert.equal(looseMatch.isDuplicate, false);
+
+  // Cosine similarity of [1, 0, 0, 0] and [0.95, 0.312, 0, 0] is ~0.95 (genuine duplicate)
+  const strongMatch = detectDuplicateGroup({
+    text: 'Low water supply pressure near Shivaji Colony Nanded',
+    categoryId: 'CAT-03',
+    taluka: 'Nanded',
+    createdAtIso: '2026-12-29T10:00:00Z',
+    existingTickets: [baseTicket],
+    existingGroups: [],
+    embedding: [0.95, 0.312, 0, 0],
+  });
+  assert.equal(strongMatch.mode, 'embedding');
+  assert.equal(strongMatch.isDuplicate, true);
+  assert.equal(strongMatch.matchedTicket?.ref_number, 'GRV-2026-1301');
+});
+
+

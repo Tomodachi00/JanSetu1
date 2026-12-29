@@ -36,9 +36,12 @@ import type {
   WebhookEvent,
 } from '../src/core/types.ts';
 import {
+  createOfficerSession,
   generateTrackingCode,
   hashPassword,
   hashTrackingCode,
+  loadPersistedOfficerSessions,
+  revokeOfficerSession,
   sha256Hex,
   timingSafeEqualHex,
   verifyPassword,
@@ -144,6 +147,39 @@ export class GrievanceStore {
     return { ok: false };
   }
 
+  public async createPersistedOfficerSession(
+    email: string,
+  ): Promise<{ token: string; expiresAt: string }> {
+    const created = createOfficerSession(email);
+    const now = Date.now();
+    const activeSessions = (this.db.officer_sessions ?? []).filter((s) => {
+      const exp = Date.parse(s.expires_at);
+      return Number.isFinite(exp) && exp > now;
+    });
+    activeSessions.push(created.record);
+    this.db.officer_sessions = activeSessions;
+
+    if (this.pgDb) {
+      await this.pgDb.upsertOfficerSession(created.record);
+    } else {
+      await this.persist();
+    }
+    return { token: created.token, expiresAt: created.expiresAt };
+  }
+
+  public async revokePersistedOfficerSession(authHeader?: string): Promise<void> {
+    const tokenHash = revokeOfficerSession(authHeader);
+    if (!tokenHash) return;
+    this.db.officer_sessions = (this.db.officer_sessions ?? []).filter(
+      (s) => s.token_hash !== tokenHash,
+    );
+    if (this.pgDb) {
+      await this.pgDb.deleteOfficerSession(tokenHash);
+    } else {
+      await this.persist();
+    }
+  }
+
   public sanitizeTicketForOfficer(ticket: Ticket): Ticket {
     const { citizen_access_hash: _hash, embedding: _emb, ...safe } = ticket;
     return safe;
@@ -213,6 +249,7 @@ export class GrievanceStore {
         if (loaded) {
           const sanitized = this.sanitizeLoadedTraces(loaded);
           this.db = loaded;
+          loadPersistedOfficerSessions(loaded.officer_sessions ?? []);
           if (sanitized) {
             await this.persist();
           }
@@ -234,6 +271,7 @@ export class GrievanceStore {
 
     this.storageBackend = 'json_file';
     this.db = this.loadOrSeedJsonDatabase();
+    loadPersistedOfficerSessions(this.db.officer_sessions ?? []);
     console.log('JanSetu storage ready: local JSON file (data/jansetu_db.json)');
   }
 
@@ -1465,14 +1503,17 @@ export class GrievanceStore {
 
   public async resetDemoState(): Promise<AppStatePayload> {
     const preservedAuth = this.db.officer_auth ?? null;
+    const preservedSessions = this.db.officer_sessions ?? [];
     if (this.pgDb) {
       this.seedDemoRecords();
       this.db.officer_auth = preservedAuth;
+      this.db.officer_sessions = preservedSessions;
       await this.persist({ replaceAll: true });
       return this.getAppState();
     }
     this.seedDemoRecords();
     this.db.officer_auth = preservedAuth;
+    this.db.officer_sessions = preservedSessions;
     fs.writeFileSync(DB_FILE, JSON.stringify(this.db, null, 2), 'utf-8');
     return this.getAppState();
   }

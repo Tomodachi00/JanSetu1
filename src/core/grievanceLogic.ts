@@ -12,6 +12,7 @@ import type {
 
 export const CONFIDENCE_THRESHOLD = 0.75;
 export const DUPLICATE_SIMILARITY_THRESHOLD = 0.42;
+export const DUPLICATE_EMBEDDING_THRESHOLD = 0.78;
 export const DUPLICATE_WINDOW_HOURS = 48;
 
 const STOP_WORDS = new Set([
@@ -353,11 +354,13 @@ export function detectDuplicateGroup(params: {
   embedding?: number[];
   windowHours?: number;
   threshold?: number;
+  embeddingThreshold?: number;
 }): {
   matchedTicket?: Ticket;
   matchedGroup?: IncidentGroup;
   similarity: number;
   isDuplicate: boolean;
+  mode: 'embedding' | 'lexical';
 } {
   const {
     text,
@@ -369,6 +372,7 @@ export function detectDuplicateGroup(params: {
     embedding,
     windowHours = DUPLICATE_WINDOW_HOURS,
     threshold = DUPLICATE_SIMILARITY_THRESHOLD,
+    embeddingThreshold = DUPLICATE_EMBEDDING_THRESHOLD,
   } = params;
 
   const queryVec = computeTermVector(tokenizeCivicText(text));
@@ -376,6 +380,9 @@ export function detectDuplicateGroup(params: {
 
   let bestTicket: Ticket | undefined;
   let bestScore = 0;
+  let bestMargin = -Infinity;
+  let bestThreshold = threshold;
+  let bestMode: 'embedding' | 'lexical' = 'lexical';
 
   for (const ticket of existingTickets) {
     if (ticket.status === 'resolved' || ticket.status === 'auto_resolved') continue;
@@ -389,22 +396,40 @@ export function detectDuplicateGroup(params: {
       tokenizeCivicText(`${ticket.raw_text} ${ticket.description} ${ticket.locality}`),
     );
     const lexicalScore = cosineSimilarityMap(queryVec, ticketVec);
-    const categoryBonus = ticket.category_id === categoryId ? 0.18 : 0;
+    const hasBothEmbeddings = Boolean(
+      embedding && ticket.embedding && embedding.length > 0 && ticket.embedding.length > 0,
+    );
 
-    let blended = lexicalScore + categoryBonus;
-    if (embedding && ticket.embedding && embedding.length > 0 && ticket.embedding.length > 0) {
-      const embedSim = cosineSimilarityArray(embedding, ticket.embedding);
-      blended = embedSim * 0.6 + lexicalScore * 0.4 + categoryBonus;
+    let score: number;
+    let candidateThreshold: number;
+    let mode: 'embedding' | 'lexical';
+    if (hasBothEmbeddings) {
+      // Dense embeddings already score ~0.55–0.70 for loosely related civic text,
+      // so keep the category nudge small and require a stricter threshold (default 0.78).
+      const embedSim = cosineSimilarityArray(embedding!, ticket.embedding!);
+      const smallCategoryNudge = ticket.category_id === categoryId ? 0.04 : 0;
+      score = embedSim * 0.8 + lexicalScore * 0.2 + smallCategoryNudge;
+      candidateThreshold = embeddingThreshold;
+      mode = 'embedding';
+    } else {
+      const categoryBonus = ticket.category_id === categoryId ? 0.18 : 0;
+      score = lexicalScore + categoryBonus;
+      candidateThreshold = threshold;
+      mode = 'lexical';
     }
 
-    if (blended > bestScore) {
-      bestScore = blended;
+    const margin = score - candidateThreshold;
+    if (margin > bestMargin || (margin === bestMargin && score > bestScore)) {
+      bestMargin = margin;
+      bestScore = score;
       bestTicket = ticket;
+      bestThreshold = candidateThreshold;
+      bestMode = mode;
     }
   }
 
   const rounded = Number(Math.min(0.99, bestScore).toFixed(3));
-  if (bestTicket && rounded >= threshold) {
+  if (bestTicket && rounded >= bestThreshold) {
     const matchedGroup = bestTicket.root_incident_id
       ? existingGroups.find((g) => g.incident_id === bestTicket.root_incident_id)
       : undefined;
@@ -413,12 +438,14 @@ export function detectDuplicateGroup(params: {
       matchedGroup,
       similarity: rounded,
       isDuplicate: true,
+      mode: bestMode,
     };
   }
 
   return {
     similarity: rounded,
     isDuplicate: false,
+    mode: bestMode,
   };
 }
 

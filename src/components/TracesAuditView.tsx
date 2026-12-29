@@ -208,11 +208,11 @@ export function TracesAuditView({
                       )}
                       <span>{copied ? 'Copied JSON' : 'Copy Trace JSON'}</span>
                     </button>
-                    {activeTrace.langfuse_synced ? (
+                    {activeTrace.langfuse_synced && /^https:\/\//i.test(activeTrace.langfuse_url) ? (
                       <a
                         href={activeTrace.langfuse_url}
                         target="_blank"
-                        rel="noreferrer"
+                        rel="noopener noreferrer"
                         className="inline-flex items-center gap-1 rounded-lg bg-blue-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-800 whitespace-nowrap"
                       >
                         <span>Open Langfuse</span>
@@ -231,6 +231,21 @@ export function TracesAuditView({
                     )}
                   </div>
                 </div>
+
+                {activeTrace.langfuse_synced && /^https:\/\//i.test(activeTrace.langfuse_url) && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-900">
+                    <span className="font-medium">Langfuse trace URL:</span>
+                    <a
+                      href={activeTrace.langfuse_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 font-mono text-[11px] text-emerald-800 underline underline-offset-2 break-all hover:text-emerald-950"
+                    >
+                      <span>{activeTrace.langfuse_url}</span>
+                      <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+                    </a>
+                  </div>
+                )}
 
                 {syncMessage && (
                   <div
