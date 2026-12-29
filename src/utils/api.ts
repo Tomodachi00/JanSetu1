@@ -9,7 +9,25 @@ import type {
   Ticket,
 } from '../core/types';
 
-export const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').trim().replace(/\/$/, '');
+const RAW_API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').trim().replace(/\/$/, '');
+
+function resolveApiBaseUrl(): string {
+  if (!RAW_API_BASE_URL || typeof window === 'undefined') {
+    return RAW_API_BASE_URL;
+  }
+  const host = window.location.hostname.toLowerCase();
+  const isLocalOrPreviewHost =
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host.startsWith('ais-dev-') ||
+    host.startsWith('ais-pre-');
+  if (isLocalOrPreviewHost || RAW_API_BASE_URL === window.location.origin) {
+    return '';
+  }
+  return RAW_API_BASE_URL;
+}
+
+export const API_BASE_URL = resolveApiBaseUrl();
 
 export function apiUrl(path: string): string {
   const normalized = path.startsWith('/') ? path : `/${path}`;
