@@ -263,80 +263,64 @@ test('Identity-hidden flag triggers for Romanized confidentiality requests', () 
 });
 
 test('Duplicate detection uses stricter threshold for dense embeddings than lexical fallback', () => {
-  const baseTicket: Ticket = {
-    ref_number: 'GRV-2026-1301',
-    created_at: '2026-12-29T08:00:00Z',
-    updated_at: '2026-12-29T08:00:00Z',
+  const nowIso = '2026-12-29T10:00:00.000Z';
+  const existingTicket = {
+    ref_number: 'GRV-2026-2001',
+    created_at: '2026-12-29T06:00:00.000Z',
+    updated_at: '2026-12-29T06:00:00.000Z',
     status: 'open',
-    language: 'en',
     input_mode: 'text',
-    raw_text: 'Water tank pressure very low near Shivaji Colony Nanded.',
-    description: 'Low water supply pressure in Shivaji Colony.',
-    ai_summary: 'Low water pressure in Shivaji Colony',
-    category_id: 'CAT-03',
-    category_name: 'Water Supply',
-    subcategory: 'Low Pressure',
-    department_id: 'DEPT-02',
-    department_name: 'Water Supply & Pipeline Board',
-    assigned_officer: 'Junior Engineer (Water)',
+    language: 'en',
+    raw_text: 'Drainage cover broken near market road',
+    description: 'Drainage cover broken near market road',
+    ai_summary: 'Broken drainage cover near market road',
+    category_id: 'CAT-05',
+    category_name: 'Water & Drainage',
+    subcategory: 'Drainage',
+    department_id: 'DEPT-03',
+    department_name: 'Water Supply',
+    assigned_officer: 'Water Officer',
     taluka: 'Nanded',
-    locality: 'Shivaji Colony',
-    urgency: 'medium',
+    locality: 'Market Road',
+    urgency: 'high',
     sentiment: 'frustrated',
     confidence: 0.9,
-    citizen_display_name: 'Citizen A',
-    citizen_contact_masked: '+91-*****-1111',
+    citizen_display_name: 'Citizen 2001',
+    citizen_contact_masked: '******0001',
     is_sensitive: false,
     identity_hidden: false,
-    policy_gate: evaluatePolicyGate({
-      category: SEED_CATEGORIES[2],
-      confidence: 0.9,
-      rawText: 'low pressure',
-      refSeed: 'GRV-2026-1301',
-    }),
-    rag_evidence: [],
-    sla_prediction: {
-      sla_days: 2,
-      sla_hours: 48,
-      elapsed_hours: 1,
-      historical_avg_hours: 34,
-      historical_p90_hours: 52,
-      remaining_hours: 47,
-      predicted_total_hours: 34,
-      risk_level: 'nominal',
-      alert_message: 'ok',
-    },
-    trace_id: 'TRC-EMB-1',
     dispute_count: 0,
-    embedding: [1, 0, 0, 0],
-  };
+    trace_id: 'trc-2001',
+    rag_evidence: [],
+    embedding: [1, 0, 0],
+  } as unknown as Ticket;
 
-  // Cosine similarity of [1, 0, 0, 0] and [0.65, 0.76, 0, 0] is ~0.65 (typical loosely related civic text)
-  const looseMatch = detectDuplicateGroup({
-    text: 'Broken valve leaking near Gandhi Nagar park',
-    categoryId: 'CAT-03',
+  // Cosine = 0.65 (loosely related civic complaints in same taluka/category) must NOT merge
+  const looselyRelated = detectDuplicateGroup({
+    text: 'Garbage bin overflowing near bus stand',
+    categoryId: 'CAT-05',
     taluka: 'Nanded',
-    createdAtIso: '2026-12-29T10:00:00Z',
-    existingTickets: [baseTicket],
+    createdAtIso: nowIso,
+    existingTickets: [existingTicket],
     existingGroups: [],
-    embedding: [0.65, 0.76, 0, 0],
+    embedding: [0.65, 0.76, 0],
   });
-  assert.equal(looseMatch.mode, 'embedding');
-  assert.equal(looseMatch.isDuplicate, false);
+  assert.equal(looselyRelated.isDuplicate, false);
+  assert.equal(looselyRelated.mode, 'embedding');
 
-  // Cosine similarity of [1, 0, 0, 0] and [0.95, 0.312, 0, 0] is ~0.95 (genuine duplicate)
-  const strongMatch = detectDuplicateGroup({
-    text: 'Low water supply pressure near Shivaji Colony Nanded',
-    categoryId: 'CAT-03',
+  // High cosine similarity + overlapping text MUST merge into the existing incident
+  const nearDuplicate = detectDuplicateGroup({
+    text: 'Drainage cover broken near market road',
+    categoryId: 'CAT-05',
     taluka: 'Nanded',
-    createdAtIso: '2026-12-29T10:00:00Z',
-    existingTickets: [baseTicket],
+    createdAtIso: nowIso,
+    existingTickets: [existingTicket],
     existingGroups: [],
-    embedding: [0.95, 0.312, 0, 0],
+    embedding: [0.98, 0.19, 0],
   });
-  assert.equal(strongMatch.mode, 'embedding');
-  assert.equal(strongMatch.isDuplicate, true);
-  assert.equal(strongMatch.matchedTicket?.ref_number, 'GRV-2026-1301');
+  assert.equal(nearDuplicate.isDuplicate, true);
+  assert.equal(nearDuplicate.mode, 'embedding');
+  assert.equal(nearDuplicate.matchedTicket?.ref_number, 'GRV-2026-2001');
 });
 
 

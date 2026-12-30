@@ -1,0 +1,36 @@
+{
+  "sequence": 1000,
+  "incident_sequence": 100,
+  "tickets": [],
+  "incident_groups": [],
+  "audit_logs": [],
+  "traces": [],
+  "webhooks": [],
+  "notifications": [],
+  "officer_auth": null,
+  "officer_sessions": [],
+  "policy_versions": [
+    {
+      "version": 1,
+      "label": "V1 — Baseline Master Policy",
+      "summary": "Initial policy seeded from grievance_category_master.csv and department_directory.csv.",
+      "status": "active",
+      "applied_at": "2026-01-01T00:00:00.000Z",
+      "applied_by": "system",
+      "idempotency_key": "policy-v1-baseline",
+      "schema_config": {
+        "category_overrides": [],
+        "required_fields": []
+      },
+      "affected_tickets_count": 0
+    }
+  ],
+  "citizens": [],
+  "citizen_notifications": [],
+  "escalation_events": [],
+  "grievance_tasks": [],
+  "task_handoffs": [],
+  "evidence_items": [],
+  "citizen_drafts": [],
+  "hotspot_reviews": []
+}
